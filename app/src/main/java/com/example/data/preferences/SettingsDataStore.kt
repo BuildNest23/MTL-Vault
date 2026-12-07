@@ -36,6 +36,9 @@ class SettingsDataStore(private val context: Context) {
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val PHONE_ENGINE = stringPreferencesKey("phone_engine")
         val EDGE_VOICE = stringPreferencesKey("edge_voice")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val GEMINI_VOICE = stringPreferencesKey("gemini_voice")
+        val GEMINI_MODEL = stringPreferencesKey("gemini_model")
         val EDGE_WIFI_ONLY = booleanPreferencesKey("edge_wifi_only")
         val CONTINUE_READING = booleanPreferencesKey("continue_reading")
         val REPLACEMENTS_ENABLED = booleanPreferencesKey("replacements_enabled")
@@ -70,6 +73,9 @@ class SettingsDataStore(private val context: Context) {
                 ttsEngine = preferences[PreferencesKeys.TTS_ENGINE] ?: "",
                 phoneEngine = preferences[PreferencesKeys.PHONE_ENGINE] ?: "",
                 edgeVoice = preferences[PreferencesKeys.EDGE_VOICE] ?: "",
+                geminiApiKey = preferences[PreferencesKeys.GEMINI_API_KEY] ?: "",
+                geminiVoice = preferences[PreferencesKeys.GEMINI_VOICE] ?: "",
+                geminiModel = preferences[PreferencesKeys.GEMINI_MODEL] ?: "",
                 edgeWifiOnly = preferences[PreferencesKeys.EDGE_WIFI_ONLY] ?: false,
                 continueReading = preferences[PreferencesKeys.CONTINUE_READING] ?: true,
                 replacementsEnabled = preferences[PreferencesKeys.REPLACEMENTS_ENABLED] ?: true,
@@ -197,6 +203,18 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun updateEdgeVoice(voice: String) {
         context.dataStore.edit { it[PreferencesKeys.EDGE_VOICE] = voice }
+    }
+
+    suspend fun updateGeminiApiKey(key: String) {
+        context.dataStore.edit { it[PreferencesKeys.GEMINI_API_KEY] = key.trim() }
+    }
+
+    suspend fun updateGeminiVoice(voice: String) {
+        context.dataStore.edit { it[PreferencesKeys.GEMINI_VOICE] = voice }
+    }
+
+    suspend fun updateGeminiModel(model: String) {
+        context.dataStore.edit { it[PreferencesKeys.GEMINI_MODEL] = model }
     }
 
     suspend fun updateEdgeWifiOnly(enabled: Boolean) {

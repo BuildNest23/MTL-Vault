@@ -508,7 +508,7 @@ fun MtlVaultNavGraph(
                 val novelId = backStackEntry.arguments?.getString("novelId") ?: ""
                 val viewModel: VoicesViewModel = viewModel(
                     factory = vmFactory {
-                        VoicesViewModel(novelId, application.novelRepository, application.voiceCastStore, application.ttsManager)
+                        VoicesViewModel(novelId, application.novelRepository, application.voiceCastStore, application.ttsManager, application.settingsDataStore)
                     }
                 )
                 VoicesScreen(

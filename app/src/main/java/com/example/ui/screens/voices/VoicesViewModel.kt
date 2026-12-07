@@ -8,6 +8,9 @@ import com.example.tts.SpeakerTags
 import com.example.tts.TtsManager
 import com.example.tts.VoiceCast
 import com.example.tts.VoiceCastStore
+import com.example.data.preferences.SettingsDataStore
+import com.example.tts.gemini.GeminiVoices
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,8 +46,13 @@ class VoicesViewModel(
     private val novelId: String,
     private val repository: NovelRepository,
     private val store: VoiceCastStore,
-    private val ttsManager: TtsManager
+    private val ttsManager: TtsManager,
+    private val settingsDataStore: SettingsDataStore? = null
 ) : ViewModel() {
+
+    /** While Gemini is the speech engine, voices here are Gemini voices and are saved separately. */
+    private var geminiMode = false
+    private var activeStore: VoiceCastStore = store
 
     private val _state = MutableStateFlow(VoicesUiState())
     val state: StateFlow<VoicesUiState> = _state.asStateFlow()
@@ -59,12 +67,16 @@ class VoicesViewModel(
     fun refresh() {
         viewModelScope.launch {
             _state.value = _state.value.copy(loading = true)
+            geminiMode = try {
+                settingsDataStore?.settingsFlow?.first()?.ttsEngine == "gemini"
+            } catch (e: Exception) { false }
+            activeStore = if (geminiMode) ttsManager.geminiCastStore else store
             val novel = repository.getNovelByIdSync(novelId)
             val title = novel?.title ?: ""
             val (foundRaw, countsRaw) = repository.findSpeakers(novelId)
 
             val (loadedCast, migrated, rows) = withContext(Dispatchers.Default) {
-                val loaded = withContext(Dispatchers.IO) { store.load(novelId) }
+                val loaded = withContext(Dispatchers.IO) { activeStore.load(novelId) }
 
                 // The reader and speech only apply replacement rules when replacements are enabled
                 // for this novel, so only transform speaker names and migrate saved keys when enabled.
@@ -92,7 +104,7 @@ class VoicesViewModel(
                 }
                 val finalCast = if (didMigrate) {
                     val updated = loaded.copy(voices = voices, genders = genders)
-                    withContext(Dispatchers.IO) { store.save(novelId, updated) }
+                    withContext(Dispatchers.IO) { activeStore.save(novelId, updated) }
                     updated
                 } else {
                     loaded
@@ -120,12 +132,12 @@ class VoicesViewModel(
                 defaultMale = cast.defaultMale,
                 defaultFemale = cast.defaultFemale,
                 rows = rows,
-                voices = ttsManager.getPhoneVoices()
+                voices = if (geminiMode) geminiVoiceList() else ttsManager.getPhoneVoices()
             )
 
             // The speech engine may still be starting; try again a few times for its voice list
             var tries = 0
-            while (_state.value.voices.isEmpty() && tries < 6) {
+            while (!geminiMode && _state.value.voices.isEmpty() && tries < 6) {
                 delay(700)
                 _state.value = _state.value.copy(voices = ttsManager.getPhoneVoices())
                 tries++
@@ -190,11 +202,18 @@ class VoicesViewModel(
 
     /** Speaks a short sample with the given voice (blank = the narrator / normal voice). */
     fun preview(voiceName: String) {
-        ttsManager.previewPhoneVoice("Hello, this is how I sound when I speak.", voiceName)
+        if (geminiMode) {
+            ttsManager.previewGeminiVoice("Hello, this is how I sound when I speak.", voiceName.ifBlank { cast.narrator })
+        } else {
+            ttsManager.previewPhoneVoice("Hello, this is how I sound when I speak.", voiceName)
+        }
     }
 
+    private fun geminiVoiceList(): List<TtsManager.PhoneVoiceInfo> =
+        GeminiVoices.all.map { TtsManager.PhoneVoiceInfo(it.name, it.name + "  (" + it.trait + ")") }
+
     private fun save() {
-        store.save(novelId, cast)
+        activeStore.save(novelId, cast)
         ttsManager.reloadCast(novelId)
     }
 }

@@ -11,6 +11,8 @@ import android.speech.tts.UtteranceProgressListener
 import com.example.tts.edge.EdgeProgress
 import com.example.tts.edge.EdgeSpeaker
 import com.example.tts.edge.EdgeVoices
+import com.example.tts.gemini.GeminiTtsClient
+import com.example.tts.gemini.GeminiVoices
 import android.speech.tts.Voice
 import android.util.Log
 import com.example.MtlVaultApplication
@@ -235,6 +237,18 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private val _edgeProgress = MutableStateFlow(EdgeProgress())
     val edgeProgress: StateFlow<EdgeProgress> = _edgeProgress.asStateFlow()
     private var edgeWifiOnly = false
+
+    // Gemini voices (online, needs an API key). They use the same download-and-play machinery as Edge.
+    private var useGemini = false
+    @Volatile private var geminiApiKey = ""
+    @Volatile private var geminiModel = GeminiVoices.MODEL_FLASH
+    private var geminiVoice: String = GeminiVoices.DEFAULT
+    private var gemini: EdgeSpeaker? = null
+    private var geminiRetryAfterMs = 0L
+    /** Voice cast used while Gemini is the engine: voice names there are Gemini voice names. */
+    val geminiCastStore = VoiceCastStore(context.applicationContext, "voice_cast_gemini")
+    @Volatile private var geminiCast = VoiceCast()
+    @Volatile private var chunkThoughts: List<Boolean> = emptyList()
 
     var onChapterCompleteCallback: (() -> Unit)? = null
     var onNextChapterRequested: (() -> Unit)? = null
@@ -700,7 +714,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val parsedParagraphs = parseParagraphsWithSpeakers(content, maxChars)
         chunks = parsedParagraphs.map { it.text }
         chunkSpeakers = parsedParagraphs.map { it.speaker }
+        chunkThoughts = parsedParagraphs.map { it.thought }
         currentCast = voiceCastStore.load(novelId)
+        geminiCast = geminiCastStore.load(novelId)
         chapterSentences = chunks.map { SentenceSplitter.splitIntoSentences(it) }
         _playbackInfo.value = _playbackInfo.value.copy(
             novelId = novelId,
@@ -738,6 +754,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             isSpeakingActive = false
             try { tts?.stop() } catch (e: Exception) { }
             edge?.stop()
+            gemini?.stop()
             _playbackInfo.value = TtsPlaybackInfo(
                 state = TtsState.PAUSED,
                 novelId = novelId,
@@ -829,7 +846,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun ensureReady(onReady: () -> Unit) {
-        if (useEdge || (isInitialized && tts != null)) {
+        if (useEdge || useGemini || (isInitialized && tts != null)) {
             onReady()
         } else {
             initEngine(onReady)
@@ -887,7 +904,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (!isSpeakingActive || currentSubUtterances.isEmpty()) return
         val sub = currentSubUtterances.getOrNull(currentSubUtteranceIndex) ?: return
 
-        if (useEdge && System.currentTimeMillis() >= edgeRetryAfterMs) {
+        if (useGemini && System.currentTimeMillis() >= geminiRetryAfterMs) {
+            speakWithGemini(chunkIndex, sub)
+            return
+        }
+        if (useEdge && !useGemini && System.currentTimeMillis() >= edgeRetryAfterMs) {
             speakWithEdge(chunkIndex, sub)
             return
         }
@@ -958,6 +979,109 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             }
         )
         queueUpcoming(chunkIndex)
+    }
+
+    private fun geminiSpeaker(): EdgeSpeaker {
+        return gemini ?: EdgeSpeaker(
+            context.applicationContext, _edgeProgress,
+            cacheFolder = "gemini_tts", extension = ".wav",
+            customSynth = { text, voice -> geminiClient.synthesize(text, voice) },
+            customClose = { geminiClient.close() }
+        ).also {
+            it.wifiOnly = edgeWifiOnly
+            gemini = it
+        }
+    }
+
+    private val geminiClient by lazy {
+        GeminiTtsClient(apiKey = { geminiApiKey }, model = { geminiModel })
+    }
+
+    /** The Gemini voice for a paragraph: the character's own, else the narrator's. Thoughts get a quiet delivery style. */
+    private fun geminiVoiceForChunk(chunkIndex: Int): String {
+        val cast = geminiCast
+        val base = cast.narrator.ifBlank { geminiVoice }.ifBlank { GeminiVoices.DEFAULT }
+        val speaker = chunkSpeakers.getOrNull(chunkIndex)
+        val voice = if (speaker != null) cast.voiceFor(speaker).ifBlank { base } else base
+        val thought = chunkThoughts.getOrNull(chunkIndex) == true
+        return if (thought) voice + GeminiVoices.STYLE_SEPARATOR + GeminiVoices.THOUGHT_STYLE else voice
+    }
+
+    /** Speaks one sentence with a Gemini voice. Falls back to the phone's voice if Gemini fails. */
+    private fun speakWithGemini(chunkIndex: Int, sub: SubUtterance) {
+        val utteranceId = "ch_${currentChapterId}_${chunkIndex}_sub_${currentSubUtteranceIndex}_base_${sub.baseCharOffset}"
+        activeUtteranceId = utteranceId
+        val voice = geminiVoiceForChunk(chunkIndex)
+        AppLogger.d("TtsManager", "speakGemini: utteranceId=$utteranceId, voice=$voice, len=${sub.text.length}")
+
+        geminiSpeaker().speak(
+            utteranceId, sub.text, voice, speechRate, speechPitch,
+            object : EdgeSpeaker.Callback {
+                override fun onStart(id: String) {
+                    if (id == activeUtteranceId) handleUtteranceStart(id)
+                }
+
+                override fun onDone(id: String) {
+                    handleUtteranceDone(id, null)
+                }
+
+                override fun onError(id: String, message: String) {
+                    if (id != activeUtteranceId || !isSpeakingActive) return
+                    AppLogger.w("TtsManager", "Gemini TTS failed ($message). Using the phone voice for a while.")
+                    geminiRetryAfterMs = System.currentTimeMillis() + 45_000L
+                    speakWithSystemEngine(chunkIndex, id, sub, message)
+                }
+            }
+        )
+        queueUpcoming(chunkIndex)
+    }
+
+    /** Switches Gemini voices on or off. The sentence being read restarts with the new setting. */
+    fun setGeminiMode(enabled: Boolean, apiKey: String, voice: String, model: String) {
+        val newVoice = voice.ifBlank { GeminiVoices.DEFAULT }
+        val newModel = model.ifBlank { GeminiVoices.MODEL_FLASH }
+        val changed = enabled != useGemini || (enabled && (newVoice != geminiVoice || newModel != geminiModel || apiKey != geminiApiKey))
+        useGemini = enabled
+        geminiApiKey = apiKey
+        geminiVoice = newVoice
+        geminiModel = newModel
+        if (!changed) return
+        geminiRetryAfterMs = 0L
+        if (!enabled) {
+            gemini?.stopQueue()
+            _edgeProgress.value = EdgeProgress()
+        }
+        if (isSpeakingActive) {
+            mainScope.launch {
+                try {
+                    tts?.stop()
+                } catch (e: Exception) {
+                    AppLogger.w("TtsManager", "Error stopping system TTS while switching voice: ${e.localizedMessage}")
+                }
+                edge?.stop()
+                gemini?.stop()
+                if (isSpeakingActive) {
+                    val resumeOffset = if (resumeChunkIndex == currentChunkIndex) resumeCharOffset else 0
+                    prepareAndSpeakChunk(currentChunkIndex, resumeOffset)
+                }
+            }
+        } else {
+            gemini?.stop()
+        }
+    }
+
+    /** Speaks a short sample with a Gemini voice (used by the Voices screen). Does nothing while reading. */
+    fun previewGeminiVoice(text: String, voice: String) {
+        if (isSpeakingActive) return
+        val v = voice.ifBlank { geminiVoice }.ifBlank { GeminiVoices.DEFAULT }
+        geminiSpeaker().speak("preview_" + System.currentTimeMillis(), text, v, 1.0f, 1.0f,
+            object : EdgeSpeaker.Callback {
+                override fun onStart(id: String) {}
+                override fun onDone(id: String) {}
+                override fun onError(id: String, message: String) {
+                    AppLogger.w("TtsManager", "Gemini preview failed: $message")
+                }
+            })
     }
 
     private fun speakWithSystemEngine(chunkIndex: Int, utteranceId: String, sub: SubUtterance, reason: String) {
@@ -1033,10 +1157,21 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             all.addAll(edgeTextsForChunk(next))
             next++
         }
-        val speaker = edge ?: return
+        val speaker = (if (useGemini) gemini else edge) ?: return
+        val voiceNow = if (useGemini) geminiVoiceForChunk(chunkIndex) else edgeVoice
+        var voiceList: List<String>? = null
+        if (useGemini) {
+            val vl = ArrayList<String>(all.size)
+            for (c in 0 until chunks.size) {
+                val v = geminiVoiceForChunk(c)
+                val n = if (c == chunkIndex) currentSubUtterances.size else edgeTextsForChunk(c).size
+                repeat(n) { vl.add(v) }
+            }
+            voiceList = vl
+        }
         speaker.syncQueue(
             "${currentNovelId}:${currentChapterId}", all, startIndex,
-            edgeVoice, speechRate, speechPitch
+            voiceNow, speechRate, speechPitch, voiceList
         )
         var following: String? = null
         var k = startIndex + 1
@@ -1048,7 +1183,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             k++
         }
         if (following != null) {
-            speaker.warmNext(following, edgeVoice, speechRate, speechPitch)
+            val followingVoice = if (useGemini) voiceList?.getOrNull(k) ?: voiceNow else edgeVoice
+            speaker.warmNext(following, followingVoice, speechRate, speechPitch)
         }
     }
 
@@ -1056,15 +1192,17 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     fun setEdgeWifiOnly(enabled: Boolean) {
         edgeWifiOnly = enabled
         edge?.wifiOnly = enabled
+        gemini?.wifiOnly = enabled
     }
 
     /** Deletes the downloaded audio of the chapter being read. */
     fun clearEdgeChapter() {
         edge?.clearChapter()
+        gemini?.clearChapter()
     }
 
     /** Size of all downloaded Edge audio in bytes. Reads the disk: call it off the main thread. */
-    fun edgeCacheSize(): Long = edgeSpeaker().cacheSizeBytes()
+    fun edgeCacheSize(): Long = edgeSpeaker().cacheSizeBytes() + geminiSpeaker().cacheSizeBytes()
 
     /**
      * Switches between the phone's own voice and Edge neural voices. If something is being read
@@ -1102,6 +1240,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     /** Removes downloaded Edge audio from the cache. */
     fun clearEdgeCache() {
         edgeSpeaker().clearCache()
+        geminiSpeaker().clearCache()
     }
 
     private fun speakCurrentChunk() {
@@ -1155,6 +1294,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             AppLogger.w("TtsManager", "Error during tts.stop on pause: ${e.localizedMessage}")
         }
         edge?.stop()
+        gemini?.stop()
         abandonAudioFocus()
         _playbackInfo.value = _playbackInfo.value.copy(state = TtsState.PAUSED)
         AppLogger.i("TtsManager", "Playback state: PAUSED")
@@ -1195,6 +1335,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         }
         edge?.stop()
         edge?.stopQueue()
+        gemini?.stop()
+        gemini?.stopQueue()
         abandonAudioFocus()
         _playbackInfo.value = _playbackInfo.value.copy(
             state = TtsState.IDLE,
@@ -1459,7 +1601,10 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     /** Re-reads the voice cast of a novel after it was edited, so the change applies straight away. */
     fun reloadCast(novelId: String) {
-        if (novelId == currentNovelId) currentCast = voiceCastStore.load(novelId)
+        if (novelId == currentNovelId) {
+            currentCast = voiceCastStore.load(novelId)
+            geminiCast = geminiCastStore.load(novelId)
+        }
     }
 
     /** A speech engine installed on the phone: its package name and display name. */
@@ -1485,7 +1630,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 reinitRequested = true
             } else {
                 initEngine {
-                    if (wasActive && !useEdge && isSpeakingActive) {
+                    if (wasActive && !useEdge && !useGemini && isSpeakingActive) {
                         val resumeOffset = if (resumeChunkIndex == currentChunkIndex) resumeCharOffset else 0
                         prepareAndSpeakChunk(currentChunkIndex, resumeOffset)
                     }
@@ -1715,6 +1860,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         stop(triggerServiceStop = true)
         edge?.release()
         edge = null
+        gemini?.release()
+        gemini = null
         try {
             tts?.shutdown()
         } catch (e: Exception) {

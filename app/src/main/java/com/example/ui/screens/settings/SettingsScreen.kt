@@ -32,6 +32,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import com.example.tts.gemini.GeminiVoices
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -305,6 +309,110 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Gemini voices",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Google's Gemini 3.8 speech. Very natural, can give each character a voice. Needs internet and a free API key from Google AI Studio (aistudio.google.com). Usage may be billed by Google.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = settings.ttsEngine == "gemini",
+                                onCheckedChange = { viewModel.updateUseGeminiVoices(it) },
+                                modifier = Modifier.testTag("settings_gemini_voices_switch")
+                            )
+                        }
+
+                        if (settings.ttsEngine == "gemini") {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            var keyDraft by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
+                            OutlinedTextField(
+                                value = keyDraft,
+                                onValueChange = { keyDraft = it },
+                                label = { Text("Gemini API key") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth().testTag("settings_gemini_key"),
+                                trailingIcon = {
+                                    if (keyDraft.trim() != settings.geminiApiKey) {
+                                        TextButton(onClick = { viewModel.updateGeminiApiKey(keyDraft) }) { Text("Save") }
+                                    }
+                                }
+                            )
+                            if (settings.geminiApiKey.isBlank()) {
+                                Text(
+                                    text = "Paste your key and tap Save. Until then the phone voice is used.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            var modelMenuOpen by remember { mutableStateOf(false) }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { modelMenuOpen = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                ) {
+                                    Text("Model: " + GeminiVoices.modelLabel(settings.geminiModel))
+                                }
+                                DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                                    listOf(GeminiVoices.MODEL_FLASH, GeminiVoices.MODEL_FLASH_LITE).forEach { m ->
+                                        DropdownMenuItem(
+                                            text = { Text(GeminiVoices.modelLabel(m)) },
+                                            onClick = {
+                                                viewModel.updateGeminiModel(m)
+                                                modelMenuOpen = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            var gVoiceMenuOpen by remember { mutableStateOf(false) }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { gVoiceMenuOpen = true },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                ) {
+                                    Text("Narrator voice: " + GeminiVoices.labelFor(settings.geminiVoice))
+                                }
+                                DropdownMenu(expanded = gVoiceMenuOpen, onDismissRequest = { gVoiceMenuOpen = false }) {
+                                    GeminiVoices.all.forEach { v ->
+                                        DropdownMenuItem(
+                                            text = { Text(v.name + " (" + v.trait + ")") },
+                                            onClick = {
+                                                viewModel.updateGeminiVoice(v.name)
+                                                gVoiceMenuOpen = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Character voices: open a novel's Voices screen and pick a Gemini voice for each @Name. Those choices are kept separate from your phone voices.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
                         }
 
                         Spacer(modifier = Modifier.height(14.dp))

@@ -9,7 +9,9 @@ data class ParsedParagraph(
     /** Normalised speaker key ("zeus"), or null for narration. */
     val speaker: String?,
     /** The speaker's name as written in the tag ("Zeus"), or null for narration. */
-    val speakerDisplay: String?
+    val speakerDisplay: String?,
+    /** True when the tag said "(thought)". */
+    val thought: Boolean = false
 )
 
 /**
@@ -35,10 +37,11 @@ object SpeakerTags {
         if (rest.isEmpty()) return null
         val display = match.groupValues[1].trim().replace(Regex("\\s+"), " ")
         val key = normalizeKey(display)
+        val thought = Regex("\\(\\s*thought", RegexOption.IGNORE_CASE).containsMatchIn(match.value)
         return if (key in NARRATION_NAMES) {
             ParsedParagraph(rest, null, null)
         } else {
-            ParsedParagraph(rest, key, display)
+            ParsedParagraph(rest, key, display, thought)
         }
     }
 
@@ -140,8 +143,8 @@ data class VoiceCast(
 }
 
 /** Saves the voice cast of each novel on the phone. */
-class VoiceCastStore(context: android.content.Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("voice_cast", android.content.Context.MODE_PRIVATE)
+class VoiceCastStore(context: android.content.Context, prefsName: String = "voice_cast") {
+    private val prefs = context.applicationContext.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
 
     fun load(novelId: String): VoiceCast = VoiceCast.fromJson(prefs.getString("cast_$novelId", null))
 

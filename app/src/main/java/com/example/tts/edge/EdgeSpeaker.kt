@@ -64,7 +64,18 @@ data class EdgeProgress(
 
 class EdgeSpeaker(
     context: Context,
-    private val progressSink: MutableStateFlow<EdgeProgress>? = null
+    private val progressSink: MutableStateFlow<EdgeProgress>? = null,
+    /** Folder (inside the app cache) for downloaded sentence audio. */
+    private val cacheFolder: String = "edge_tts",
+    /** File extension of the downloaded audio. */
+    private val extension: String = ".mp3",
+    /**
+     * Another speech service to download from instead of Edge (Gemini uses this). Gets the text and
+     * the voice, and returns the audio file's bytes. Speed is then applied by the player only, so
+     * changing the speed never downloads anything again.
+     */
+    private val customSynth: (suspend (text: String, voice: String) -> ByteArray)? = null,
+    private val customClose: (() -> Unit)? = null
 ) {
 
     interface Callback {
@@ -76,11 +87,11 @@ class EdgeSpeaker(
     private data class Params(val voice: String, val rate: String, val pitch: String)
 
     private val appContext = context.applicationContext
-    private val client = EdgeTtsClient()
+    private val client: EdgeTtsClient? = if (customSynth == null) EdgeTtsClient() else null
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val netGate = Semaphore(4)
-    private val cacheDir = File(appContext.cacheDir, "edge_tts").apply { mkdirs() }
+    private val cacheDir = File(appContext.cacheDir, cacheFolder).apply { mkdirs() }
     private val inFlight = HashMap<String, Deferred<File>>()
 
     private val generation = AtomicInteger(0)
@@ -148,7 +159,7 @@ class EdgeSpeaker(
             }
 
             val params = Params(voice, rateString(rate), pitchString(pitch))
-            val extraSpeed = if (rate > 2f) rate / 2f else 1f
+            val extraSpeed = if (customSynth != null) rate else if (rate > 2f) rate / 2f else 1f
 
             // If this sentence was pre-warmed, take its ready player right now (before anything else
             // can replace it).
@@ -190,7 +201,9 @@ class EdgeSpeaker(
      */
     fun syncQueue(
         chapterKey: String, texts: List<String>, startIndex: Int,
-        voice: String, rate: Float, pitch: Float
+        voice: String, rate: Float, pitch: Float,
+        /** Optional voice for each text (same order as [texts]); null = [voice] for all. */
+        voices: List<String>? = null
     ) {
         runOnMain {
             val params = Params(voice, rateString(rate), pitchString(pitch))
@@ -205,12 +218,15 @@ class EdgeSpeaker(
             queueJob = ioScope.launch {
                 val speakable = ArrayList<String>(texts.size)
                 val files = ArrayList<File>(texts.size)
+                val itemParams = ArrayList<Params>(texts.size)
                 var startSpeakable = 0
                 for ((i, t) in texts.withIndex()) {
                     if (t.none { it.isLetterOrDigit() }) continue
                     if (i < startIndex) startSpeakable++
+                    val p = if (voices != null && i < voices.size) params.copy(voice = voices[i]) else params
                     speakable.add(t)
-                    files.add(cacheFile(t, params))
+                    itemParams.add(p)
+                    files.add(cacheFile(t, p))
                 }
                 val names = HashSet<String>(files.size * 2)
                 for (f in files) names.add(f.name)
@@ -239,7 +255,7 @@ class EdgeSpeaker(
                 } else {
                     files.size
                 }
-                runQueue(speakable, files, params, startSpeakable, end)
+                runQueue(speakable, files, itemParams, startSpeakable, end)
             }
             startProgressLoop()
         }
@@ -253,7 +269,7 @@ class EdgeSpeaker(
         }
     }
 
-    private suspend fun runQueue(texts: List<String>, files: List<File>, params: Params, from: Int, to: Int) {
+    private suspend fun runQueue(texts: List<String>, files: List<File>, params: List<Params>, from: Int, to: Int) {
         val gate = Semaphore(QUEUE_PARALLEL)
         val failures = AtomicInteger(0)
         coroutineScope {
@@ -269,7 +285,7 @@ class EdgeSpeaker(
                 }
                 launch {
                     try {
-                        startSynthesis(texts[i], params).await()
+                        startSynthesis(texts[i], params[i]).await()
                         failures.set(0)
                     } catch (e: CancellationException) {
                         throw e
@@ -336,7 +352,7 @@ class EdgeSpeaker(
     /** Total size of all downloaded Edge audio. Reads the disk, so call it off the main thread. */
     fun cacheSizeBytes(): Long {
         return try {
-            (cacheDir.listFiles() ?: emptyArray()).filter { it.name.endsWith(".mp3") }.sumOf { it.length() }
+            (cacheDir.listFiles() ?: emptyArray()).filter { it.name.endsWith(extension) }.sumOf { it.length() }
         } catch (e: Exception) {
             0L
         }
@@ -499,7 +515,8 @@ class EdgeSpeaker(
             discardStandby()
             mainScope.cancel()
             ioScope.cancel()
-            client.close()
+            client?.close()
+            customClose?.invoke()
         }
     }
 
@@ -528,7 +545,8 @@ class EdgeSpeaker(
                             if (file.exists() && file.length() > 0L) {
                                 file
                             } else {
-                                val bytes = client.synthesize(text, params.voice, params.rate, params.pitch)
+                                val bytes = customSynth?.invoke(text, params.voice)
+                                    ?: client!!.synthesize(text, params.voice, params.rate, params.pitch)
                                 val tmp = File(cacheDir, "$key.tmp")
                                 tmp.writeBytes(bytes)
                                 if (!tmp.renameTo(file)) {
@@ -557,7 +575,7 @@ class EdgeSpeaker(
             val v = b.toInt() and 0xFF
             hex.append(digits[v shr 4]).append(digits[v and 0x0F])
         }
-        return File(cacheDir, hex.toString() + ".mp3")
+        return File(cacheDir, hex.toString() + extension)
     }
 
     private fun pruneCache() {
@@ -566,7 +584,7 @@ class EdgeSpeaker(
             for (f in files) {
                 if (f.name.endsWith(".tmp")) f.delete()
             }
-            val mp3s = files.filter { it.name.endsWith(".mp3") && it.exists() }
+            val mp3s = files.filter { it.name.endsWith(extension) && it.exists() }
             var total = mp3s.sumOf { it.length() }
             val maxBytes = 150L * 1024L * 1024L
             val targetBytes = 100L * 1024L * 1024L
@@ -701,12 +719,14 @@ class EdgeSpeaker(
 
     /** App rate 0.5x..2.5x -> Edge percent. The service handles up to +100%; the rest is done by the player. */
     private fun rateString(rate: Float): String {
+        if (customSynth != null) return "+0%"
         val percent = ((rate - 1f) * 100f).roundToInt().coerceIn(-50, 100)
         return String.format(Locale.US, "%+d%%", percent)
     }
 
     /** App pitch 0.5..2.0 (1.0 = normal) -> Edge Hertz offset. */
     private fun pitchString(pitch: Float): String {
+        if (customSynth != null) return "+0Hz"
         val hertz = ((pitch - 1f) * 50f).roundToInt().coerceIn(-100, 100)
         return String.format(Locale.US, "%+dHz", hertz)
     }

@@ -161,6 +161,25 @@ class SettingsViewModel(
         }
     }
 
+    /** Turns Gemini voices on (engine "gemini") or off (back to the phone voice). */
+    fun updateUseGeminiVoices(use: Boolean) {
+        viewModelScope.launch {
+            settingsDataStore.updateTtsEngine(if (use) "gemini" else "")
+        }
+    }
+
+    fun updateGeminiApiKey(key: String) {
+        viewModelScope.launch { settingsDataStore.updateGeminiApiKey(key) }
+    }
+
+    fun updateGeminiVoice(voice: String) {
+        viewModelScope.launch { settingsDataStore.updateGeminiVoice(voice) }
+    }
+
+    fun updateGeminiModel(model: String) {
+        viewModelScope.launch { settingsDataStore.updateGeminiModel(model) }
+    }
+
     fun clearEdgeCache() {
         ttsManager?.clearEdgeCache()
     }
@@ -355,6 +374,7 @@ class SettingsViewModel(
                 withContext(Dispatchers.IO) {
                     CoverStorage.deleteAllCovers(appContext)
                     VoiceCastStore(appContext).clearAll()
+                    VoiceCastStore(appContext, "voice_cast_gemini").clearAll()
                 }
             }
             AppLogger.i("Settings", "resetAllData finished")

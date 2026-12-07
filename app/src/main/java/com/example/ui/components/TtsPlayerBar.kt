@@ -89,6 +89,7 @@ fun TtsPlayerBar(
     onSetSleepAtChapterEnd: () -> Unit = {},
     onCancelSleep: () -> Unit = {},
     useEdge: Boolean = false,
+    useGemini: Boolean = false,
     edgeVoice: String = "",
     onUseEdgeChange: (Boolean) -> Unit = {},
     onEdgeVoiceChange: (String) -> Unit = {},
@@ -118,7 +119,7 @@ fun TtsPlayerBar(
                 .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp)
         ) {
             val showStatus = playbackInfo.state == TtsState.PLAYING || playbackInfo.state == TtsState.PAUSED
-            val showRing = useEdge && edgeProgress.total > 0
+            val showRing = (useEdge || useGemini) && edgeProgress.total > 0
 
             if (showStatus || showRing) {
                 Row(
@@ -309,7 +310,7 @@ fun TtsPlayerBar(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${String.format("%.1fx", speechRate)} speed • ${if (useEdge) "Edge neural" else "Phone voice"}",
+                            text = "${String.format("%.1fx", speechRate)} speed • ${if (useEdge) "Edge neural" else if (useGemini) "Gemini" else "Phone voice"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
