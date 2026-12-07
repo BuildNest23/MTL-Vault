@@ -12,6 +12,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -200,6 +203,13 @@ fun ReaderScreen(
     // Back closes the chapter list first
     BackHandler(enabled = drawerState.isOpen) {
         drawerScope.launch { drawerState.close() }
+    }
+    // Back dismisses the text-selection popup first (registered last, so it wins over the others)
+    val selectionFocusManager = LocalFocusManager.current
+    val selectionMenuShown = selectionToolbar.menu != null
+    BackHandler(enabled = selectionMenuShown) {
+        selectionFocusManager.clearFocus()
+        selectionToolbar.hide()
     }
 
     LaunchedEffect(Unit) {
@@ -552,6 +562,17 @@ fun ReaderScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(bgColor)
+            // While the selection popup is showing, any new touch dismisses it (and the selection).
+            // Observed on the Initial pass without consuming, so the touch still works normally.
+            .pointerInput(selectionMenuShown) {
+                if (selectionMenuShown) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        selectionFocusManager.clearFocus()
+                        selectionToolbar.hide()
+                    }
+                }
+            }
     ) {
         // Content Area with LazyColumn for high performance.
         // Wrapped in a SelectionContainer so text can be long-pressed and selected; the floating
