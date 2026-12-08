@@ -22,10 +22,12 @@ data class ReaderSettings(
     val ttsRate: Float = 1.0f,
     val ttsPitch: Float = 1.0f,
     val ttsVoice: String = "",
-    val ttsEngine: String = "", // "" = phone voice, "edge" = Edge neural voices, "gemini" = Gemini voices (both online)
-    val geminiApiKey: String = "", // never saved in backups
-    val geminiVoice: String = "",
-    val geminiModel: String = "", // "" = gemini-3.8-flash-tts
+    val ttsEngine: String = "", // "" = phone voice, "edge" = Edge neural voices, "api" = online voice API
+    val apiType: String = "openai", // "openai" (Kokoro and other OpenAI-style servers) or "gemini"
+    val apiUrl: String = "", // server address for "openai", e.g. http://192.168.1.50:8880
+    val apiKey: String = "", // optional for home servers; never saved in backups
+    val apiModel: String = "", // "" = kokoro (openai) / gemini-3.8-flash-tts (gemini)
+    val apiVoice: String = "", // narrator voice; "" = the API's default
     val phoneEngine: String = "", // package of the phone speech engine to use ("" = the system default)
     val edgeVoice: String = "",
     val edgeWifiOnly: Boolean = false, // download the whole chapter ahead only on Wi-Fi / unmetered networks

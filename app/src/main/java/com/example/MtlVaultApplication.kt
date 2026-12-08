@@ -91,9 +91,10 @@ class MtlVaultApplication : Application() {
                 AppLogger.isDetailedLogging = settings.detailedLogging
                 ttsManager.setSpeechRate(settings.ttsRate)
                 ttsManager.setSpeechPitch(settings.ttsPitch)
-                ttsManager.setGeminiMode(
-                    settings.ttsEngine == "gemini", settings.geminiApiKey,
-                    settings.geminiVoice, settings.geminiModel
+                ttsManager.setApiMode(
+                    settings.ttsEngine == "api" || settings.ttsEngine == "gemini",
+                    if (settings.ttsEngine == "gemini") "gemini" else settings.apiType,
+                    settings.apiUrl, settings.apiKey, settings.apiModel, settings.apiVoice
                 )
                 ttsManager.setEdgeMode(settings.ttsEngine == "edge", settings.edgeVoice)
                 ttsManager.setEdgeWifiOnly(settings.edgeWifiOnly)

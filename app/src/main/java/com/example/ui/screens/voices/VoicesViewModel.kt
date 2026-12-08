@@ -9,7 +9,6 @@ import com.example.tts.TtsManager
 import com.example.tts.VoiceCast
 import com.example.tts.VoiceCastStore
 import com.example.data.preferences.SettingsDataStore
-import com.example.tts.gemini.GeminiVoices
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -68,9 +67,9 @@ class VoicesViewModel(
         viewModelScope.launch {
             _state.value = _state.value.copy(loading = true)
             geminiMode = try {
-                settingsDataStore?.settingsFlow?.first()?.ttsEngine == "gemini"
+                settingsDataStore?.settingsFlow?.first()?.ttsEngine.let { it == "api" || it == "gemini" }
             } catch (e: Exception) { false }
-            activeStore = if (geminiMode) ttsManager.geminiCastStore else store
+            activeStore = if (geminiMode) ttsManager.apiCastStore else store
             val novel = repository.getNovelByIdSync(novelId)
             val title = novel?.title ?: ""
             val (foundRaw, countsRaw) = repository.findSpeakers(novelId)
@@ -132,7 +131,7 @@ class VoicesViewModel(
                 defaultMale = cast.defaultMale,
                 defaultFemale = cast.defaultFemale,
                 rows = rows,
-                voices = if (geminiMode) geminiVoiceList() else ttsManager.getPhoneVoices()
+                voices = if (geminiMode) apiVoiceList() else ttsManager.getPhoneVoices()
             )
 
             // The speech engine may still be starting; try again a few times for its voice list
@@ -203,14 +202,16 @@ class VoicesViewModel(
     /** Speaks a short sample with the given voice (blank = the narrator / normal voice). */
     fun preview(voiceName: String) {
         if (geminiMode) {
-            ttsManager.previewGeminiVoice("Hello, this is how I sound when I speak.", voiceName.ifBlank { cast.narrator })
+            ttsManager.previewApiVoice("Hello, this is how I sound when I speak.", voiceName.ifBlank { cast.narrator })
         } else {
             ttsManager.previewPhoneVoice("Hello, this is how I sound when I speak.", voiceName)
         }
     }
 
-    private fun geminiVoiceList(): List<TtsManager.PhoneVoiceInfo> =
-        GeminiVoices.all.map { TtsManager.PhoneVoiceInfo(it.name, it.name + "  (" + it.trait + ")") }
+    private suspend fun apiVoiceList(): List<TtsManager.PhoneVoiceInfo> =
+        withContext(Dispatchers.IO) {
+            ttsManager.apiVoices().map { TtsManager.PhoneVoiceInfo(it, ttsManager.apiVoiceLabel(it)) }
+        }
 
     private fun save() {
         activeStore.save(novelId, cast)

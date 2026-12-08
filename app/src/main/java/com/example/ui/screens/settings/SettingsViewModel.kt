@@ -161,24 +161,21 @@ class SettingsViewModel(
         }
     }
 
-    /** Turns Gemini voices on (engine "gemini") or off (back to the phone voice). */
-    fun updateUseGeminiVoices(use: Boolean) {
+    /** Turns the online voice API on (engine "api") or off (back to the phone voice). */
+    fun updateUseApiVoices(use: Boolean) {
         viewModelScope.launch {
-            settingsDataStore.updateTtsEngine(if (use) "gemini" else "")
+            settingsDataStore.updateTtsEngine(if (use) "api" else "")
         }
     }
 
-    fun updateGeminiApiKey(key: String) {
-        viewModelScope.launch { settingsDataStore.updateGeminiApiKey(key) }
-    }
+    fun updateApiType(type: String) { viewModelScope.launch { settingsDataStore.updateApiType(type) } }
+    fun updateApiUrl(url: String) { viewModelScope.launch { settingsDataStore.updateApiUrl(url) } }
+    fun updateApiKey(key: String) { viewModelScope.launch { settingsDataStore.updateApiKey(key) } }
+    fun updateApiModel(model: String) { viewModelScope.launch { settingsDataStore.updateApiModel(model) } }
+    fun updateApiVoice(voice: String) { viewModelScope.launch { settingsDataStore.updateApiVoice(voice) } }
 
-    fun updateGeminiVoice(voice: String) {
-        viewModelScope.launch { settingsDataStore.updateGeminiVoice(voice) }
-    }
-
-    fun updateGeminiModel(model: String) {
-        viewModelScope.launch { settingsDataStore.updateGeminiModel(model) }
-    }
+    /** Voices the API offers (asks the server for OpenAI-style APIs). */
+    suspend fun apiVoices(): List<String> = ttsManager?.apiVoices() ?: emptyList()
 
     fun clearEdgeCache() {
         ttsManager?.clearEdgeCache()
@@ -374,7 +371,7 @@ class SettingsViewModel(
                 withContext(Dispatchers.IO) {
                     CoverStorage.deleteAllCovers(appContext)
                     VoiceCastStore(appContext).clearAll()
-                    VoiceCastStore(appContext, "voice_cast_gemini").clearAll()
+                    VoiceCastStore(appContext, "voice_cast_api").clearAll()
                 }
             }
             AppLogger.i("Settings", "resetAllData finished")

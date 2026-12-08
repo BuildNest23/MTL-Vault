@@ -1011,7 +1011,7 @@ fun ReaderScreen(
                 onRateChange = { viewModel.setTtsRate(it) },
                 onPitchChange = { viewModel.setTtsPitch(it) },
                 useEdge = settings.ttsEngine == "edge",
-                useGemini = settings.ttsEngine == "gemini",
+                useGemini = settings.ttsEngine == "api" || settings.ttsEngine == "gemini",
                 edgeVoice = settings.edgeVoice,
                 onUseEdgeChange = { viewModel.setUseEdgeVoices(it) },
                 onEdgeVoiceChange = { viewModel.setEdgeVoice(it) },

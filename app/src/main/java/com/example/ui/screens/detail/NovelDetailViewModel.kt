@@ -305,7 +305,7 @@ class NovelDetailViewModel(
                 withContext(Dispatchers.IO) {
                     CoverStorage.deleteOwnCover(appContext, effectiveCoverUri)
                     VoiceCastStore(appContext).delete(novelId)
-                    VoiceCastStore(appContext, "voice_cast_gemini").delete(novelId)
+                    VoiceCastStore(appContext, "voice_cast_api").delete(novelId)
                 }
             }
             _events.emit(DetailEvent.ShowToast("Novel deleted."))

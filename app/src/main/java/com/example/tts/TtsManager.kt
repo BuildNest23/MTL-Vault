@@ -11,6 +11,7 @@ import android.speech.tts.UtteranceProgressListener
 import com.example.tts.edge.EdgeProgress
 import com.example.tts.edge.EdgeSpeaker
 import com.example.tts.edge.EdgeVoices
+import com.example.tts.api.OpenAiSpeechClient
 import com.example.tts.gemini.GeminiTtsClient
 import com.example.tts.gemini.GeminiVoices
 import android.speech.tts.Voice
@@ -238,16 +239,20 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     val edgeProgress: StateFlow<EdgeProgress> = _edgeProgress.asStateFlow()
     private var edgeWifiOnly = false
 
-    // Gemini voices (online, needs an API key). They use the same download-and-play machinery as Edge.
-    private var useGemini = false
-    @Volatile private var geminiApiKey = ""
-    @Volatile private var geminiModel = GeminiVoices.MODEL_FLASH
-    private var geminiVoice: String = GeminiVoices.DEFAULT
-    private var gemini: EdgeSpeaker? = null
-    private var geminiRetryAfterMs = 0L
-    /** Voice cast used while Gemini is the engine: voice names there are Gemini voice names. */
-    val geminiCastStore = VoiceCastStore(context.applicationContext, "voice_cast_gemini")
-    @Volatile private var geminiCast = VoiceCast()
+    // Online voice API (a Gemini key, or any OpenAI-compatible server such as a Kokoro on your home server).
+    // It uses the same download-and-play machinery as Edge.
+    private var useApi = false
+    @Volatile private var apiType = "openai" // "openai" or "gemini"
+    @Volatile private var apiUrl = ""
+    @Volatile private var apiKey = ""
+    @Volatile private var apiModel = ""
+    private var apiVoice: String = ""
+    private var apiRef: EdgeSpeaker? = null
+    private var apiSpeakerType = ""
+    private var apiRetryAfterMs = 0L
+    /** Voice cast used while the online API is the engine: voice names there are the API's voice names. */
+    val apiCastStore = VoiceCastStore(context.applicationContext, "voice_cast_api")
+    @Volatile private var apiCast = VoiceCast()
     @Volatile private var chunkThoughts: List<Boolean> = emptyList()
 
     var onChapterCompleteCallback: (() -> Unit)? = null
@@ -716,7 +721,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         chunkSpeakers = parsedParagraphs.map { it.speaker }
         chunkThoughts = parsedParagraphs.map { it.thought }
         currentCast = voiceCastStore.load(novelId)
-        geminiCast = geminiCastStore.load(novelId)
+        apiCast = apiCastStore.load(novelId)
         chapterSentences = chunks.map { SentenceSplitter.splitIntoSentences(it) }
         _playbackInfo.value = _playbackInfo.value.copy(
             novelId = novelId,
@@ -754,7 +759,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             isSpeakingActive = false
             try { tts?.stop() } catch (e: Exception) { }
             edge?.stop()
-            gemini?.stop()
+            apiRef?.stop()
             _playbackInfo.value = TtsPlaybackInfo(
                 state = TtsState.PAUSED,
                 novelId = novelId,
@@ -846,7 +851,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun ensureReady(onReady: () -> Unit) {
-        if (useEdge || useGemini || (isInitialized && tts != null)) {
+        if (useEdge || useApi || (isInitialized && tts != null)) {
             onReady()
         } else {
             initEngine(onReady)
@@ -904,11 +909,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (!isSpeakingActive || currentSubUtterances.isEmpty()) return
         val sub = currentSubUtterances.getOrNull(currentSubUtteranceIndex) ?: return
 
-        if (useGemini && System.currentTimeMillis() >= geminiRetryAfterMs) {
-            speakWithGemini(chunkIndex, sub)
+        if (useApi && System.currentTimeMillis() >= apiRetryAfterMs) {
+            speakWithApi(chunkIndex, sub)
             return
         }
-        if (useEdge && !useGemini && System.currentTimeMillis() >= edgeRetryAfterMs) {
+        if (useEdge && !useApi && System.currentTimeMillis() >= edgeRetryAfterMs) {
             speakWithEdge(chunkIndex, sub)
             return
         }
@@ -981,40 +986,55 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         queueUpcoming(chunkIndex)
     }
 
-    private fun geminiSpeaker(): EdgeSpeaker {
-        return gemini ?: EdgeSpeaker(
+    private val geminiClientInst by lazy {
+        GeminiTtsClient(apiKey = { apiKey }, model = { apiModel.ifBlank { GeminiVoices.MODEL_FLASH } })
+    }
+    private val openAiClientInst by lazy {
+        OpenAiSpeechClient(url = { apiUrl }, apiKey = { apiKey }, model = { apiModel })
+    }
+
+    private fun apiSpeaker(): EdgeSpeaker {
+        // Gemini audio is WAV; OpenAI-style servers are asked for MP3 (much smaller on disk)
+        if (apiRef != null && apiSpeakerType != apiType) {
+            apiRef?.release()
+            apiRef = null
+        }
+        return apiRef ?: EdgeSpeaker(
             context.applicationContext, _edgeProgress,
-            cacheFolder = "gemini_tts", extension = ".wav",
-            customSynth = { text, voice -> geminiClient.synthesize(text, voice) },
-            customClose = { geminiClient.close() }
+            cacheFolder = "api_tts_$apiType", extension = if (apiType == "gemini") ".wav" else ".mp3",
+            customSynth = { text, voice ->
+                if (apiType == "gemini") geminiClientInst.synthesize(text, voice)
+                else openAiClientInst.synthesize(text, voice)
+            },
+            customClose = { }
         ).also {
             it.wifiOnly = edgeWifiOnly
-            gemini = it
+            apiRef = it
+            apiSpeakerType = apiType
         }
     }
 
-    private val geminiClient by lazy {
-        GeminiTtsClient(apiKey = { geminiApiKey }, model = { geminiModel })
-    }
+    private fun defaultApiVoice(): String =
+        if (apiType == "gemini") GeminiVoices.DEFAULT else ""
 
-    /** The Gemini voice for a paragraph: the character's own, else the narrator's. Thoughts get a quiet delivery style. */
-    private fun geminiVoiceForChunk(chunkIndex: Int): String {
-        val cast = geminiCast
-        val base = cast.narrator.ifBlank { geminiVoice }.ifBlank { GeminiVoices.DEFAULT }
+    /** The voice for a paragraph: the character's own, else the narrator's. Thoughts get a quiet delivery style (Gemini only). */
+    private fun apiVoiceForChunk(chunkIndex: Int): String {
+        val cast = apiCast
+        val base = cast.narrator.ifBlank { apiVoice }.ifBlank { defaultApiVoice() }
         val speaker = chunkSpeakers.getOrNull(chunkIndex)
         val voice = if (speaker != null) cast.voiceFor(speaker).ifBlank { base } else base
         val thought = chunkThoughts.getOrNull(chunkIndex) == true
-        return if (thought) voice + GeminiVoices.STYLE_SEPARATOR + GeminiVoices.THOUGHT_STYLE else voice
+        return if (thought && apiType == "gemini") voice + GeminiVoices.STYLE_SEPARATOR + GeminiVoices.THOUGHT_STYLE else voice
     }
 
-    /** Speaks one sentence with a Gemini voice. Falls back to the phone's voice if Gemini fails. */
-    private fun speakWithGemini(chunkIndex: Int, sub: SubUtterance) {
+    /** Speaks one sentence with the online API. Falls back to the phone's voice if it fails. */
+    private fun speakWithApi(chunkIndex: Int, sub: SubUtterance) {
         val utteranceId = "ch_${currentChapterId}_${chunkIndex}_sub_${currentSubUtteranceIndex}_base_${sub.baseCharOffset}"
         activeUtteranceId = utteranceId
-        val voice = geminiVoiceForChunk(chunkIndex)
-        AppLogger.d("TtsManager", "speakGemini: utteranceId=$utteranceId, voice=$voice, len=${sub.text.length}")
+        val voice = apiVoiceForChunk(chunkIndex)
+        AppLogger.d("TtsManager", "speakApi($apiType): utteranceId=$utteranceId, voice=$voice, len=${sub.text.length}")
 
-        geminiSpeaker().speak(
+        apiSpeaker().speak(
             utteranceId, sub.text, voice, speechRate, speechPitch,
             object : EdgeSpeaker.Callback {
                 override fun onStart(id: String) {
@@ -1027,8 +1047,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
                 override fun onError(id: String, message: String) {
                     if (id != activeUtteranceId || !isSpeakingActive) return
-                    AppLogger.w("TtsManager", "Gemini TTS failed ($message). Using the phone voice for a while.")
-                    geminiRetryAfterMs = System.currentTimeMillis() + 45_000L
+                    AppLogger.w("TtsManager", "Online voice API failed ($message). Using the phone voice for a while.")
+                    apiRetryAfterMs = System.currentTimeMillis() + 45_000L
                     speakWithSystemEngine(chunkIndex, id, sub, message)
                 }
             }
@@ -1036,19 +1056,24 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         queueUpcoming(chunkIndex)
     }
 
-    /** Switches Gemini voices on or off. The sentence being read restarts with the new setting. */
-    fun setGeminiMode(enabled: Boolean, apiKey: String, voice: String, model: String) {
-        val newVoice = voice.ifBlank { GeminiVoices.DEFAULT }
-        val newModel = model.ifBlank { GeminiVoices.MODEL_FLASH }
-        val changed = enabled != useGemini || (enabled && (newVoice != geminiVoice || newModel != geminiModel || apiKey != geminiApiKey))
-        useGemini = enabled
-        geminiApiKey = apiKey
-        geminiVoice = newVoice
-        geminiModel = newModel
+    /** Switches the online voice API on or off. The sentence being read restarts with the new setting. */
+    fun setApiMode(enabled: Boolean, type: String, url: String, key: String, model: String, voice: String) {
+        val newType = if (type == "gemini") "gemini" else "openai"
+        val changed = enabled != useApi || (enabled && (
+            newType != apiType || url != apiUrl || key != apiKey || model != apiModel || voice != apiVoice))
+        // Audio made by another model or server must not be reused
+        val sourceChanged = newType != apiType || url != apiUrl || model != apiModel
+        useApi = enabled
+        apiType = newType
+        apiUrl = url
+        apiKey = key
+        apiModel = model
+        apiVoice = voice
         if (!changed) return
-        geminiRetryAfterMs = 0L
+        if (sourceChanged) apiRef?.clearCache()
+        apiRetryAfterMs = 0L
         if (!enabled) {
-            gemini?.stopQueue()
+            apiRef?.stopQueue()
             _edgeProgress.value = EdgeProgress()
         }
         if (isSpeakingActive) {
@@ -1059,27 +1084,43 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                     AppLogger.w("TtsManager", "Error stopping system TTS while switching voice: ${e.localizedMessage}")
                 }
                 edge?.stop()
-                gemini?.stop()
+                apiRef?.stop()
                 if (isSpeakingActive) {
                     val resumeOffset = if (resumeChunkIndex == currentChunkIndex) resumeCharOffset else 0
                     prepareAndSpeakChunk(currentChunkIndex, resumeOffset)
                 }
             }
         } else {
-            gemini?.stop()
+            apiRef?.stop()
         }
     }
 
-    /** Speaks a short sample with a Gemini voice (used by the Voices screen). Does nothing while reading. */
-    fun previewGeminiVoice(text: String, voice: String) {
+    /** The voices the online API offers. Asks the server for OpenAI-style APIs (empty if it has no list). Call off the main thread. */
+    suspend fun apiVoices(): List<String> {
+        return if (apiType == "gemini") {
+            GeminiVoices.all.map { it.name }
+        } else {
+            try { openAiClientInst.listVoices() } catch (e: Exception) {
+                AppLogger.w("TtsManager", "Could not list API voices: ${e.localizedMessage}")
+                emptyList()
+            }
+        }
+    }
+
+    /** Label shown in lists for an API voice. */
+    fun apiVoiceLabel(name: String): String =
+        if (apiType == "gemini") GeminiVoices.labelFor(name) else name
+
+    /** Speaks a short sample with an API voice (used by the Voices screen). Does nothing while reading. */
+    fun previewApiVoice(text: String, voice: String) {
         if (isSpeakingActive) return
-        val v = voice.ifBlank { geminiVoice }.ifBlank { GeminiVoices.DEFAULT }
-        geminiSpeaker().speak("preview_" + System.currentTimeMillis(), text, v, 1.0f, 1.0f,
+        val v = voice.ifBlank { apiVoice }.ifBlank { defaultApiVoice() }
+        apiSpeaker().speak("preview_" + System.currentTimeMillis(), text, v, 1.0f, 1.0f,
             object : EdgeSpeaker.Callback {
                 override fun onStart(id: String) {}
                 override fun onDone(id: String) {}
                 override fun onError(id: String, message: String) {
-                    AppLogger.w("TtsManager", "Gemini preview failed: $message")
+                    AppLogger.w("TtsManager", "Online voice API preview failed: $message")
                 }
             })
     }
@@ -1157,13 +1198,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             all.addAll(edgeTextsForChunk(next))
             next++
         }
-        val speaker = (if (useGemini) gemini else edge) ?: return
-        val voiceNow = if (useGemini) geminiVoiceForChunk(chunkIndex) else edgeVoice
+        val speaker = (if (useApi) apiRef else edge) ?: return
+        val voiceNow = if (useApi) apiVoiceForChunk(chunkIndex) else edgeVoice
         var voiceList: List<String>? = null
-        if (useGemini) {
+        if (useApi) {
             val vl = ArrayList<String>(all.size)
             for (c in 0 until chunks.size) {
-                val v = geminiVoiceForChunk(c)
+                val v = apiVoiceForChunk(c)
                 val n = if (c == chunkIndex) currentSubUtterances.size else edgeTextsForChunk(c).size
                 repeat(n) { vl.add(v) }
             }
@@ -1183,7 +1224,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             k++
         }
         if (following != null) {
-            val followingVoice = if (useGemini) voiceList?.getOrNull(k) ?: voiceNow else edgeVoice
+            val followingVoice = if (useApi) voiceList?.getOrNull(k) ?: voiceNow else edgeVoice
             speaker.warmNext(following, followingVoice, speechRate, speechPitch)
         }
     }
@@ -1192,17 +1233,17 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     fun setEdgeWifiOnly(enabled: Boolean) {
         edgeWifiOnly = enabled
         edge?.wifiOnly = enabled
-        gemini?.wifiOnly = enabled
+        apiRef?.wifiOnly = enabled
     }
 
     /** Deletes the downloaded audio of the chapter being read. */
     fun clearEdgeChapter() {
         edge?.clearChapter()
-        gemini?.clearChapter()
+        apiRef?.clearChapter()
     }
 
     /** Size of all downloaded Edge audio in bytes. Reads the disk: call it off the main thread. */
-    fun edgeCacheSize(): Long = edgeSpeaker().cacheSizeBytes() + geminiSpeaker().cacheSizeBytes()
+    fun edgeCacheSize(): Long = edgeSpeaker().cacheSizeBytes() + apiSpeaker().cacheSizeBytes()
 
     /**
      * Switches between the phone's own voice and Edge neural voices. If something is being read
@@ -1240,7 +1281,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     /** Removes downloaded Edge audio from the cache. */
     fun clearEdgeCache() {
         edgeSpeaker().clearCache()
-        geminiSpeaker().clearCache()
+        apiSpeaker().clearCache()
     }
 
     private fun speakCurrentChunk() {
@@ -1294,7 +1335,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             AppLogger.w("TtsManager", "Error during tts.stop on pause: ${e.localizedMessage}")
         }
         edge?.stop()
-        gemini?.stop()
+        apiRef?.stop()
         abandonAudioFocus()
         _playbackInfo.value = _playbackInfo.value.copy(state = TtsState.PAUSED)
         AppLogger.i("TtsManager", "Playback state: PAUSED")
@@ -1335,8 +1376,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         }
         edge?.stop()
         edge?.stopQueue()
-        gemini?.stop()
-        gemini?.stopQueue()
+        apiRef?.stop()
+        apiRef?.stopQueue()
         abandonAudioFocus()
         _playbackInfo.value = _playbackInfo.value.copy(
             state = TtsState.IDLE,
@@ -1603,7 +1644,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     fun reloadCast(novelId: String) {
         if (novelId == currentNovelId) {
             currentCast = voiceCastStore.load(novelId)
-            geminiCast = geminiCastStore.load(novelId)
+            apiCast = apiCastStore.load(novelId)
         }
     }
 
@@ -1630,7 +1671,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 reinitRequested = true
             } else {
                 initEngine {
-                    if (wasActive && !useEdge && !useGemini && isSpeakingActive) {
+                    if (wasActive && !useEdge && !useApi && isSpeakingActive) {
                         val resumeOffset = if (resumeChunkIndex == currentChunkIndex) resumeCharOffset else 0
                         prepareAndSpeakChunk(currentChunkIndex, resumeOffset)
                     }
@@ -1860,8 +1901,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         stop(triggerServiceStop = true)
         edge?.release()
         edge = null
-        gemini?.release()
-        gemini = null
+        apiRef?.release()
+        apiRef = null
         try {
             tts?.shutdown()
         } catch (e: Exception) {

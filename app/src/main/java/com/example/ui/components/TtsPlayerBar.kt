@@ -310,7 +310,7 @@ fun TtsPlayerBar(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${String.format("%.1fx", speechRate)} speed • ${if (useEdge) "Edge neural" else if (useGemini) "Gemini" else "Phone voice"}",
+                            text = "${String.format("%.1fx", speechRate)} speed • ${if (useEdge) "Edge neural" else if (useGemini) "Online API" else "Phone voice"}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -36,9 +36,11 @@ class SettingsDataStore(private val context: Context) {
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
         val PHONE_ENGINE = stringPreferencesKey("phone_engine")
         val EDGE_VOICE = stringPreferencesKey("edge_voice")
-        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
-        val GEMINI_VOICE = stringPreferencesKey("gemini_voice")
-        val GEMINI_MODEL = stringPreferencesKey("gemini_model")
+        val API_TYPE = stringPreferencesKey("api_type")
+        val API_URL = stringPreferencesKey("api_url")
+        val API_KEY = stringPreferencesKey("api_key")
+        val API_MODEL = stringPreferencesKey("api_model")
+        val API_VOICE = stringPreferencesKey("api_voice")
         val EDGE_WIFI_ONLY = booleanPreferencesKey("edge_wifi_only")
         val CONTINUE_READING = booleanPreferencesKey("continue_reading")
         val REPLACEMENTS_ENABLED = booleanPreferencesKey("replacements_enabled")
@@ -73,9 +75,11 @@ class SettingsDataStore(private val context: Context) {
                 ttsEngine = preferences[PreferencesKeys.TTS_ENGINE] ?: "",
                 phoneEngine = preferences[PreferencesKeys.PHONE_ENGINE] ?: "",
                 edgeVoice = preferences[PreferencesKeys.EDGE_VOICE] ?: "",
-                geminiApiKey = preferences[PreferencesKeys.GEMINI_API_KEY] ?: "",
-                geminiVoice = preferences[PreferencesKeys.GEMINI_VOICE] ?: "",
-                geminiModel = preferences[PreferencesKeys.GEMINI_MODEL] ?: "",
+                apiType = preferences[PreferencesKeys.API_TYPE] ?: "openai",
+                apiUrl = preferences[PreferencesKeys.API_URL] ?: "",
+                apiKey = preferences[PreferencesKeys.API_KEY] ?: "",
+                apiModel = preferences[PreferencesKeys.API_MODEL] ?: "",
+                apiVoice = preferences[PreferencesKeys.API_VOICE] ?: "",
                 edgeWifiOnly = preferences[PreferencesKeys.EDGE_WIFI_ONLY] ?: false,
                 continueReading = preferences[PreferencesKeys.CONTINUE_READING] ?: true,
                 replacementsEnabled = preferences[PreferencesKeys.REPLACEMENTS_ENABLED] ?: true,
@@ -205,16 +209,29 @@ class SettingsDataStore(private val context: Context) {
         context.dataStore.edit { it[PreferencesKeys.EDGE_VOICE] = voice }
     }
 
-    suspend fun updateGeminiApiKey(key: String) {
-        context.dataStore.edit { it[PreferencesKeys.GEMINI_API_KEY] = key.trim() }
+    suspend fun updateApiType(type: String) {
+        // Model and voice names belong to one kind of API, so forget the old ones
+        context.dataStore.edit {
+            it[PreferencesKeys.API_TYPE] = type
+            it[PreferencesKeys.API_MODEL] = ""
+            it[PreferencesKeys.API_VOICE] = ""
+        }
     }
 
-    suspend fun updateGeminiVoice(voice: String) {
-        context.dataStore.edit { it[PreferencesKeys.GEMINI_VOICE] = voice }
+    suspend fun updateApiUrl(url: String) {
+        context.dataStore.edit { it[PreferencesKeys.API_URL] = url.trim() }
     }
 
-    suspend fun updateGeminiModel(model: String) {
-        context.dataStore.edit { it[PreferencesKeys.GEMINI_MODEL] = model }
+    suspend fun updateApiKey(key: String) {
+        context.dataStore.edit { it[PreferencesKeys.API_KEY] = key.trim() }
+    }
+
+    suspend fun updateApiModel(model: String) {
+        context.dataStore.edit { it[PreferencesKeys.API_MODEL] = model.trim() }
+    }
+
+    suspend fun updateApiVoice(voice: String) {
+        context.dataStore.edit { it[PreferencesKeys.API_VOICE] = voice.trim() }
     }
 
     suspend fun updateEdgeWifiOnly(enabled: Boolean) {
