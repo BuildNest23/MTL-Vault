@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ReaderSettings
+import com.example.tts.gemini.GeminiVoices
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
@@ -41,6 +42,12 @@ class SettingsDataStore(private val context: Context) {
         val API_KEY = stringPreferencesKey("api_key")
         val API_MODEL = stringPreferencesKey("api_model")
         val API_VOICE = stringPreferencesKey("api_voice")
+        val OPENAI_API_KEY = stringPreferencesKey("openai_api_key")
+        val OPENAI_API_MODEL = stringPreferencesKey("openai_api_model")
+        val OPENAI_API_VOICE = stringPreferencesKey("openai_api_voice")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val GEMINI_API_MODEL = stringPreferencesKey("gemini_api_model")
+        val GEMINI_API_VOICE = stringPreferencesKey("gemini_api_voice")
         val EDGE_WIFI_ONLY = booleanPreferencesKey("edge_wifi_only")
         val CONTINUE_READING = booleanPreferencesKey("continue_reading")
         val REPLACEMENTS_ENABLED = booleanPreferencesKey("replacements_enabled")
@@ -63,6 +70,37 @@ class SettingsDataStore(private val context: Context) {
             }
         }
         .map { preferences ->
+            val rawEngine = preferences[PreferencesKeys.TTS_ENGINE] ?: ""
+            val storedApiType = preferences[PreferencesKeys.API_TYPE]
+            val effectiveType = when {
+                storedApiType == "gemini" -> "gemini"
+                storedApiType == "openai" -> "openai"
+                rawEngine == "gemini" -> "gemini"
+                else -> "openai"
+            }
+            val legacyKey = preferences[PreferencesKeys.API_KEY] ?: ""
+            val legacyModel = preferences[PreferencesKeys.API_MODEL] ?: ""
+            val legacyVoice = preferences[PreferencesKeys.API_VOICE] ?: ""
+
+            val openaiKey = preferences[PreferencesKeys.OPENAI_API_KEY]
+                ?: if (effectiveType == "openai") legacyKey else ""
+            val openaiModel = preferences[PreferencesKeys.OPENAI_API_MODEL]
+                ?: if (effectiveType == "openai") legacyModel else ""
+            val openaiVoice = preferences[PreferencesKeys.OPENAI_API_VOICE]
+                ?: if (effectiveType == "openai") legacyVoice else ""
+
+            val geminiKey = preferences[PreferencesKeys.GEMINI_API_KEY]
+                ?: if (effectiveType == "gemini") legacyKey else ""
+            val rawGeminiModel = preferences[PreferencesKeys.GEMINI_API_MODEL]
+                ?: if (effectiveType == "gemini") legacyModel else ""
+            val geminiModel = if (rawGeminiModel.isBlank()) "" else GeminiVoices.normalizeModel(rawGeminiModel)
+            val geminiVoice = preferences[PreferencesKeys.GEMINI_API_VOICE]
+                ?: if (effectiveType == "gemini") legacyVoice else ""
+
+            val activeKey = if (effectiveType == "gemini") geminiKey else openaiKey
+            val activeModel = if (effectiveType == "gemini") geminiModel else openaiModel
+            val activeVoice = if (effectiveType == "gemini") geminiVoice else openaiVoice
+
             ReaderSettings(
                 theme = preferences[PreferencesKeys.THEME] ?: "light",
                 fontSize = preferences[PreferencesKeys.FONT_SIZE] ?: 18,
@@ -72,14 +110,20 @@ class SettingsDataStore(private val context: Context) {
                 ttsRate = preferences[PreferencesKeys.TTS_RATE] ?: 1.0f,
                 ttsPitch = preferences[PreferencesKeys.TTS_PITCH] ?: 1.0f,
                 ttsVoice = preferences[PreferencesKeys.TTS_VOICE] ?: "",
-                ttsEngine = preferences[PreferencesKeys.TTS_ENGINE] ?: "",
+                ttsEngine = if (rawEngine == "gemini") "api" else rawEngine,
                 phoneEngine = preferences[PreferencesKeys.PHONE_ENGINE] ?: "",
                 edgeVoice = preferences[PreferencesKeys.EDGE_VOICE] ?: "",
-                apiType = preferences[PreferencesKeys.API_TYPE] ?: "openai",
+                apiType = effectiveType,
                 apiUrl = preferences[PreferencesKeys.API_URL] ?: "",
-                apiKey = preferences[PreferencesKeys.API_KEY] ?: "",
-                apiModel = preferences[PreferencesKeys.API_MODEL] ?: "",
-                apiVoice = preferences[PreferencesKeys.API_VOICE] ?: "",
+                apiKey = activeKey,
+                apiModel = activeModel,
+                apiVoice = activeVoice,
+                openaiApiKey = openaiKey,
+                openaiModel = openaiModel,
+                openaiVoice = openaiVoice,
+                geminiApiKey = geminiKey,
+                geminiModel = geminiModel,
+                geminiVoice = geminiVoice,
                 edgeWifiOnly = preferences[PreferencesKeys.EDGE_WIFI_ONLY] ?: false,
                 continueReading = preferences[PreferencesKeys.CONTINUE_READING] ?: true,
                 replacementsEnabled = preferences[PreferencesKeys.REPLACEMENTS_ENABLED] ?: true,
@@ -194,7 +238,14 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun updateTtsEngine(engine: String) {
-        context.dataStore.edit { it[PreferencesKeys.TTS_ENGINE] = engine }
+        context.dataStore.edit { prefs ->
+            if (engine == "gemini") {
+                prefs[PreferencesKeys.TTS_ENGINE] = "api"
+                prefs[PreferencesKeys.API_TYPE] = "gemini"
+            } else {
+                prefs[PreferencesKeys.TTS_ENGINE] = engine
+            }
+        }
     }
 
     suspend fun updatePhoneEngine(packageName: String) {
@@ -210,11 +261,12 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun updateApiType(type: String) {
-        // Model and voice names belong to one kind of API, so forget the old ones
-        context.dataStore.edit {
-            it[PreferencesKeys.API_TYPE] = type
-            it[PreferencesKeys.API_MODEL] = ""
-            it[PreferencesKeys.API_VOICE] = ""
+        val normalized = if (type == "gemini") "gemini" else "openai"
+        context.dataStore.edit { prefs ->
+            prefs[PreferencesKeys.API_TYPE] = normalized
+            if (prefs[PreferencesKeys.TTS_ENGINE] == "gemini") {
+                prefs[PreferencesKeys.TTS_ENGINE] = "api"
+            }
         }
     }
 
@@ -222,16 +274,69 @@ class SettingsDataStore(private val context: Context) {
         context.dataStore.edit { it[PreferencesKeys.API_URL] = url.trim() }
     }
 
+    suspend fun updateOpenAiApiKey(key: String) {
+        context.dataStore.edit { it[PreferencesKeys.OPENAI_API_KEY] = key.trim() }
+    }
+
+    suspend fun updateOpenAiModel(model: String) {
+        context.dataStore.edit { it[PreferencesKeys.OPENAI_API_MODEL] = model.trim() }
+    }
+
+    suspend fun updateOpenAiVoice(voice: String) {
+        context.dataStore.edit { it[PreferencesKeys.OPENAI_API_VOICE] = voice.trim() }
+    }
+
+    suspend fun updateGeminiApiKey(key: String) {
+        context.dataStore.edit { it[PreferencesKeys.GEMINI_API_KEY] = key.trim() }
+    }
+
+    suspend fun updateGeminiModel(model: String) {
+        val trimmed = model.trim()
+        context.dataStore.edit {
+            it[PreferencesKeys.GEMINI_API_MODEL] = if (trimmed.isBlank()) "" else GeminiVoices.normalizeModel(trimmed)
+        }
+    }
+
+    suspend fun updateGeminiVoice(voice: String) {
+        context.dataStore.edit { it[PreferencesKeys.GEMINI_API_VOICE] = voice.trim() }
+    }
+
     suspend fun updateApiKey(key: String) {
-        context.dataStore.edit { it[PreferencesKeys.API_KEY] = key.trim() }
+        val trimmed = key.trim()
+        context.dataStore.edit { prefs ->
+            if (isGeminiSelected(prefs)) {
+                prefs[PreferencesKeys.GEMINI_API_KEY] = trimmed
+            } else {
+                prefs[PreferencesKeys.OPENAI_API_KEY] = trimmed
+            }
+        }
     }
 
     suspend fun updateApiModel(model: String) {
-        context.dataStore.edit { it[PreferencesKeys.API_MODEL] = model.trim() }
+        val trimmed = model.trim()
+        context.dataStore.edit { prefs ->
+            if (isGeminiSelected(prefs)) {
+                prefs[PreferencesKeys.GEMINI_API_MODEL] = if (trimmed.isBlank()) "" else GeminiVoices.normalizeModel(trimmed)
+            } else {
+                prefs[PreferencesKeys.OPENAI_API_MODEL] = trimmed
+            }
+        }
     }
 
     suspend fun updateApiVoice(voice: String) {
-        context.dataStore.edit { it[PreferencesKeys.API_VOICE] = voice.trim() }
+        val trimmed = voice.trim()
+        context.dataStore.edit { prefs ->
+            if (isGeminiSelected(prefs)) {
+                prefs[PreferencesKeys.GEMINI_API_VOICE] = trimmed
+            } else {
+                prefs[PreferencesKeys.OPENAI_API_VOICE] = trimmed
+            }
+        }
+    }
+
+    private fun isGeminiSelected(prefs: Preferences): Boolean {
+        val stored = prefs[PreferencesKeys.API_TYPE]
+        return stored == "gemini" || (stored == null && prefs[PreferencesKeys.TTS_ENGINE] == "gemini")
     }
 
     suspend fun updateEdgeWifiOnly(enabled: Boolean) {

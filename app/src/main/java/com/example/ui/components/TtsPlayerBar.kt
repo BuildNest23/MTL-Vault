@@ -1,12 +1,18 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,9 +51,12 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -69,6 +78,7 @@ import com.example.tts.TtsPlaybackInfo
 import com.example.tts.TtsState
 import com.example.tts.edge.EdgeProgress
 import com.example.tts.edge.EdgeVoices
+import com.example.tts.gemini.GeminiVoices
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +103,7 @@ fun TtsPlayerBar(
     onSetSleepAtChapterEnd: () -> Unit = {},
     onCancelSleep: () -> Unit = {},
     useEdge: Boolean = false,
+    useApi: Boolean = false,
     useGemini: Boolean = false,
     edgeVoice: String = "",
     onUseEdgeChange: (Boolean) -> Unit = {},
@@ -133,8 +144,9 @@ fun TtsPlayerBar(
                 .navigationBarsPadding()
                 .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 10.dp)
         ) {
+            val isApiActive = useApi || useGemini
             val showStatus = playbackInfo.state == TtsState.PLAYING || playbackInfo.state == TtsState.PAUSED
-            val showRing = (useEdge || useGemini) && edgeProgress.total > 0
+            val showRing = (useEdge || isApiActive) && edgeProgress.total > 0
 
             if (showStatus || showRing) {
                 Row(
@@ -300,103 +312,43 @@ fun TtsPlayerBar(
     // Spacious Voice, Speed & Sleep Timer Modal Bottom Sheet
     if (showVoiceSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val isApiActive = useApi || useGemini
         ModalBottomSheet(
             onDismissRequest = { showVoiceSheet = false },
             sheetState = sheetState,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             containerColor = MaterialTheme.colorScheme.surface
         ) {
-            // false = main window (active engine, voice, speed, sleep); true = second window (engine switches)
+            // false = Controls page (active engine, voice, speed, pitch, sleep); true = Engines page
             var enginePage by remember { mutableStateOf(false) }
-            val engineKey = if (useEdge) "edge" else if (useGemini) "api" else ""
+            val engineKey = if (useEdge) "edge" else if (isApiActive) "api" else ""
+            val activeEngineShortLabel = when (engineKey) {
+                "edge" -> "Edge neural"
+                "api" -> if (apiType == "gemini") "Gemini API" else "Speech server"
+                else -> "Phone voice"
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp)
-                    .pointerInput(enginePage) {
-                        var total = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { total = 0f },
-                            onHorizontalDrag = { _, dx -> total += dx },
-                            onDragEnd = {
-                                if (total < -120f && !enginePage) enginePage = true
-                                else if (total > 120f && enginePage) enginePage = false
-                            }
-                        )
-                    }
             ) {
-                if (enginePage) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = { enginePage = false }, modifier = Modifier.testTag("tts_engines_back")) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-                        Column {
-                            Text(
-                                text = "Voice engines",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "Only one is on at a time",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 520.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        EngineSwitchCard(
-                            title = "Edge neural voice",
-                            subtitle = "Natural neural voices over internet",
-                            selected = engineKey == "edge",
-                            enabled = true,
-                            tag = "tts_engine_edge",
-                            onSelected = { onEngineChange("edge") },
-                            onDeselected = { onEngineChange("") }
-                        )
-                        EngineSwitchCard(
-                            title = "Online voice API",
-                            subtitle = if (apiConfigured)
-                                (if (apiType == "gemini") "Google Gemini" else "Your own speech server (Kokoro, etc.)")
-                            else "Not set up yet. Add the server or key in Settings first.",
-                            selected = engineKey == "api",
-                            enabled = apiConfigured,
-                            tag = "tts_engine_api",
-                            onSelected = { onEngineChange("api") },
-                            onDeselected = { onEngineChange("") }
-                        )
-                        EngineSwitchCard(
-                            title = "Phone voice",
-                            subtitle = "Your phone's own speech engine. Works offline.",
-                            selected = engineKey == "",
-                            enabled = true,
-                            tag = "tts_engine_phone",
-                            onSelected = { onEngineChange("") },
-                            onDeselected = {}
-                        )
-                    }
-                } else {
+                // Header row: title + Stop action
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Narration & Sleep",
+                            text = if (enginePage) "Voice Engines" else "Narration & Sleep",
                             style = MaterialTheme.typography.headlineSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${String.format("%.1fx", speechRate)} speed • ${if (useEdge) "Edge neural" else if (useGemini) "Online API" else "Phone voice"}",
+                            text = "${String.format("%.1fx", speechRate)} speed • $activeEngineShortLabel",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -419,253 +371,356 @@ fun TtsPlayerBar(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
-                // Active engine + its voice picker; the switches are on the second window
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(
-                                    text = when (engineKey) {
-                                        "edge" -> "Edge neural voice"
-                                        "api" -> if (apiType == "gemini") "Online API (Gemini)" else "Online API (your server)"
-                                        else -> "Phone voice"
-                                    },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (engineKey == "") "Speaking offline with your phone" else "Speaking over internet",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            TextButton(
-                                onClick = { enginePage = true },
-                                modifier = Modifier.testTag("tts_engines_open")
-                            ) { Text("Engines  >") }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-                        var voiceMenuOpen by remember { mutableStateOf(false) }
-                        var loadedVoices by remember(engineKey, voiceMenuOpen) { mutableStateOf<List<Pair<String, String>>?>(null) }
-                        LaunchedEffect(voiceMenuOpen, engineKey) {
-                            if (voiceMenuOpen) {
-                                loadedVoices = when (engineKey) {
-                                    "api" -> loadApiVoices()
-                                    "" -> loadPhoneVoices()
-                                    else -> emptyList()
-                                }
-                            }
-                        }
-                        val currentVoiceLabel = when (engineKey) {
-                            "edge" -> EdgeVoices.labelFor(edgeVoice)
-                            "api" -> apiVoice.ifBlank { "Default" }
-                            else -> phoneVoice.ifBlank { "Default" }
-                        }
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = { voiceMenuOpen = true },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 46.dp)
-                                    .testTag("tts_voice_button")
-                            ) {
-                                Text("Voice: $currentVoiceLabel")
-                            }
-                            DropdownMenu(
-                                expanded = voiceMenuOpen,
-                                onDismissRequest = { voiceMenuOpen = false }
-                            ) {
-                                if (engineKey == "edge") {
-                                    EdgeVoices.all.forEach { voice ->
-                                        DropdownMenuItem(
-                                            text = { Text(voice.label) },
-                                            onClick = {
-                                                onEdgeVoiceChange(voice.shortName)
-                                                voiceMenuOpen = false
-                                            }
-                                        )
-                                    }
-                                } else {
-                                    val list = loadedVoices
-                                    DropdownMenuItem(
-                                        text = { Text("Default") },
-                                        onClick = {
-                                            if (engineKey == "api") onApiVoiceChange("") else onPhoneVoiceChange("")
-                                            voiceMenuOpen = false
-                                        }
-                                    )
-                                    if (list == null) {
-                                        DropdownMenuItem(text = { Text("Loading...") }, onClick = {})
-                                    } else if (list.isEmpty()) {
-                                        DropdownMenuItem(
-                                            text = { Text("No voices found") },
-                                            onClick = { voiceMenuOpen = false }
-                                        )
-                                    } else {
-                                        list.forEach { (name, label) ->
-                                            DropdownMenuItem(
-                                                text = { Text(label) },
-                                                onClick = {
-                                                    if (engineKey == "api") onApiVoiceChange(name) else onPhoneVoiceChange(name)
-                                                    voiceMenuOpen = false
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // Speed Slider
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Narration Speed",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = String.format("%.1fx", speechRate),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Slider(
-                    value = speechRate,
-                    onValueChange = onRateChange,
-                    valueRange = 0.5f..2.5f,
-                    steps = 7
-                )
-
-                // Pitch Slider
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Voice Pitch",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Text(
-                        text = String.format("%.1fx", speechPitch),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Slider(
-                    value = speechPitch,
-                    onValueChange = onPitchChange,
-                    valueRange = 0.5f..2.0f,
-                    steps = 5
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Sleep Timer
-                var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
-                LaunchedEffect(sleepTimer.endAtMs) {
-                    while (sleepTimer.endAtMs > 0L) {
-                        nowMs = System.currentTimeMillis()
-                        delay(15_000L)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Bedtime,
-                            contentDescription = null,
-                            tint = if (sleepTimer.active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "Sleep Timer",
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                    }
-                    Text(
-                        text = when {
-                            sleepTimer.endAtMs > 0L -> {
-                                val mins = ((sleepTimer.endAtMs - nowMs + 59_999L) / 60_000L).coerceAtLeast(1L)
-                                "Pauses in $mins min"
-                            }
-                            sleepTimer.atChapterEnd -> "Stops after chapter"
-                            else -> "Off"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (sleepTimer.active) MaterialTheme.colorScheme.secondary
-                        else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
+                // Clean segmented page switcher (does not conflict with sliders or horizontal scroll)
+                SingleChoiceSegmentedButtonRow(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .testTag("tts_sheet_switcher")
                 ) {
-                    val chipColors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
-                    )
-                    FilterChip(
-                        selected = !sleepTimer.active,
-                        onClick = onCancelSleep,
-                        label = { Text("Off", fontSize = 12.sp) },
-                        shape = RoundedCornerShape(10.dp),
-                        colors = chipColors,
-                        modifier = Modifier.testTag("sleep_off")
-                    )
-                    listOf(15, 30, 45, 60).forEach { m ->
-                        FilterChip(
-                            selected = sleepTimer.endAtMs > 0L && sleepTimer.minutes == m,
-                            onClick = { onSetSleepMinutes(m) },
-                            label = { Text("$m min", fontSize = 12.sp) },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = chipColors,
-                            modifier = Modifier.testTag("sleep_$m")
-                        )
+                    SegmentedButton(
+                        selected = !enginePage,
+                        onClick = { enginePage = false },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        modifier = Modifier.testTag("tts_engines_back")
+                    ) {
+                        Text("Controls", maxLines = 1)
                     }
-                    FilterChip(
-                        selected = sleepTimer.atChapterEnd,
-                        onClick = onSetSleepAtChapterEnd,
-                        label = { Text("End of chapter", fontSize = 12.sp) },
-                        shape = RoundedCornerShape(10.dp),
-                        colors = chipColors,
-                        modifier = Modifier.testTag("sleep_chapter_end")
-                    )
+                    SegmentedButton(
+                        selected = enginePage,
+                        onClick = { enginePage = true },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        modifier = Modifier.testTag("tts_engines_open")
+                    ) {
+                        Text("Engines", maxLines = 1)
+                    }
                 }
-                } // end of main window
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                AnimatedContent(
+                    targetState = enginePage,
+                    transitionSpec = {
+                        val direction = if (targetState) 1 else -1
+                        (slideInHorizontally(animationSpec = tween(220)) { width -> direction * (width / 4) } +
+                            fadeIn(animationSpec = tween(180))) togetherWith
+                            (slideOutHorizontally(animationSpec = tween(200)) { width -> -direction * (width / 4) } +
+                                fadeOut(animationSpec = tween(150)))
+                    },
+                    label = "tts_sheet_page_transition"
+                ) { showEngines ->
+                    if (showEngines) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 500.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Choose which speech engine reads aloud. Only one is active at a time.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            EngineOptionCard(
+                                title = "Phone voice",
+                                subtitle = "Your device's offline speech engine. Supports per-character casts.",
+                                selected = engineKey == "",
+                                enabled = true,
+                                tag = "tts_engine_phone",
+                                onSelect = { onEngineChange("") }
+                            )
+                            EngineOptionCard(
+                                title = "Edge neural voice",
+                                subtitle = "Natural Microsoft neural voices over the internet.",
+                                selected = engineKey == "edge",
+                                enabled = true,
+                                tag = "tts_engine_edge",
+                                onSelect = { onEngineChange("edge") }
+                            )
+                            EngineOptionCard(
+                                title = "Online voice API",
+                                subtitle = if (apiConfigured) {
+                                    if (apiType == "gemini") {
+                                        "Google Gemini 2.5 TTS • Ready"
+                                    } else {
+                                        "OpenAI-compatible server (Kokoro, etc.) • Ready"
+                                    }
+                                } else {
+                                    if (apiType == "gemini") {
+                                        "Not set up yet. Add your Gemini API key in Settings."
+                                    } else {
+                                        "Not set up yet. Add your server address in Settings."
+                                    }
+                                },
+                                selected = engineKey == "api",
+                                enabled = apiConfigured,
+                                tag = "tts_engine_api",
+                                onSelect = { onEngineChange("api") }
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            // Active engine summary + voice picker
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                            ) {
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                            Text(
+                                                text = when (engineKey) {
+                                                    "edge" -> "Edge neural voice"
+                                                    "api" -> if (apiType == "gemini") "Online API (Google Gemini)" else "Online API (Kokoro / server)"
+                                                    else -> "Phone voice"
+                                                },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = if (engineKey == "") "Speaking offline on your device" else "Streaming neural audio over internet",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            onClick = { enginePage = true },
+                                            modifier = Modifier.testTag("tts_switch_engine_link")
+                                        ) {
+                                            Text("Switch")
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    var voiceMenuOpen by remember { mutableStateOf(false) }
+                                    var loadedVoices by remember(engineKey, apiType, voiceMenuOpen) {
+                                        mutableStateOf<List<Pair<String, String>>?>(null)
+                                    }
+                                    LaunchedEffect(voiceMenuOpen, engineKey, apiType) {
+                                        if (voiceMenuOpen) {
+                                            loadedVoices = when (engineKey) {
+                                                "api" -> loadApiVoices()
+                                                "" -> loadPhoneVoices()
+                                                else -> emptyList()
+                                            }
+                                        }
+                                    }
+                                    val currentVoiceLabel = when (engineKey) {
+                                        "edge" -> EdgeVoices.labelFor(edgeVoice)
+                                        "api" -> if (apiType == "gemini") {
+                                            GeminiVoices.labelFor(apiVoice.ifBlank { GeminiVoices.DEFAULT })
+                                        } else {
+                                            apiVoice.ifBlank { "Default" }
+                                        }
+                                        else -> phoneVoice.ifBlank { "Default" }
+                                    }
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(
+                                            onClick = { voiceMenuOpen = true },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("tts_voice_button")
+                                        ) {
+                                            Text("Voice: $currentVoiceLabel", maxLines = 1)
+                                        }
+                                        DropdownMenu(
+                                            expanded = voiceMenuOpen,
+                                            onDismissRequest = { voiceMenuOpen = false }
+                                        ) {
+                                            if (engineKey == "edge") {
+                                                EdgeVoices.all.forEach { voice ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(voice.label) },
+                                                        onClick = {
+                                                            onEdgeVoiceChange(voice.shortName)
+                                                            voiceMenuOpen = false
+                                                        }
+                                                    )
+                                                }
+                                            } else {
+                                                val list = loadedVoices
+                                                DropdownMenuItem(
+                                                    text = { Text("Default") },
+                                                    onClick = {
+                                                        if (engineKey == "api") onApiVoiceChange("") else onPhoneVoiceChange("")
+                                                        voiceMenuOpen = false
+                                                    }
+                                                )
+                                                if (list == null) {
+                                                    DropdownMenuItem(text = { Text("Loading...") }, onClick = {})
+                                                } else if (list.isEmpty()) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("No voices found") },
+                                                        onClick = { voiceMenuOpen = false }
+                                                    )
+                                                } else {
+                                                    list.forEach { (name, label) ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(label) },
+                                                            onClick = {
+                                                                if (engineKey == "api") onApiVoiceChange(name) else onPhoneVoiceChange(name)
+                                                                voiceMenuOpen = false
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(16.dp))
+
+                            // Speed Slider
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Narration Speed",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = String.format("%.1fx", speechRate),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Slider(
+                                value = speechRate,
+                                onValueChange = onRateChange,
+                                valueRange = 0.5f..2.5f,
+                                steps = 7
+                            )
+
+                            // Pitch Slider
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Voice Pitch",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = String.format("%.1fx", speechPitch),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Slider(
+                                value = speechPitch,
+                                onValueChange = onPitchChange,
+                                valueRange = 0.5f..2.0f,
+                                steps = 5
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            // Sleep Timer
+                            var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+                            LaunchedEffect(sleepTimer.endAtMs) {
+                                while (sleepTimer.endAtMs > 0L) {
+                                    nowMs = System.currentTimeMillis()
+                                    delay(15_000L)
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Bedtime,
+                                        contentDescription = null,
+                                        tint = if (sleepTimer.active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Sleep Timer",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        sleepTimer.endAtMs > 0L -> {
+                                            val mins = ((sleepTimer.endAtMs - nowMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                                            "Pauses in $mins min"
+                                        }
+                                        sleepTimer.atChapterEnd -> "Stops after chapter"
+                                        else -> "Off"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (sleepTimer.active) MaterialTheme.colorScheme.secondary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val chipColors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                FilterChip(
+                                    selected = !sleepTimer.active,
+                                    onClick = onCancelSleep,
+                                    label = { Text("Off", fontSize = 12.sp) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = chipColors,
+                                    modifier = Modifier.testTag("sleep_off")
+                                )
+                                listOf(15, 30, 45, 60).forEach { m ->
+                                    FilterChip(
+                                        selected = sleepTimer.endAtMs > 0L && sleepTimer.minutes == m,
+                                        onClick = { onSetSleepMinutes(m) },
+                                        label = { Text("$m min", fontSize = 12.sp) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = chipColors,
+                                        modifier = Modifier.testTag("sleep_$m")
+                                    )
+                                }
+                                FilterChip(
+                                    selected = sleepTimer.atChapterEnd,
+                                    onClick = onSetSleepAtChapterEnd,
+                                    label = { Text("End of chapter", fontSize = 12.sp) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = chipColors,
+                                    modifier = Modifier.testTag("sleep_chapter_end")
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -683,43 +738,75 @@ fun TtsPlayerBar(
     }
 }
 
-
-/** One engine on the "Voice engines" window: a card with a switch. Turning the selected one off goes back to [onDeselected]. */
+/** Single-choice engine card on the "Engines" tab of the narration sheet. */
 @Composable
-private fun EngineSwitchCard(
+private fun EngineOptionCard(
     title: String,
     subtitle: String,
     selected: Boolean,
     enabled: Boolean,
     tag: String,
-    onSelected: () -> Unit,
-    onDeselected: () -> Unit
+    onSelect: () -> Unit
 ) {
+    val borderColor = when {
+        selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.75f)
+        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    }
+    val containerColor = when {
+        selected -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        !enabled -> MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.55f)
+        else -> MaterialTheme.colorScheme.surfaceContainerLow
+    }
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onSelect)
+            .testTag(tag),
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-        else MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+        color = containerColor,
+        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (enabled) MaterialTheme.colorScheme.onSurface
+                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+                    )
+                    if (selected) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Active engine",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    subtitle,
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                 )
             }
-            Switch(
-                checked = selected,
-                enabled = enabled,
-                onCheckedChange = { on -> if (on) onSelected() else onDeselected() },
-                modifier = Modifier.testTag(tag)
+            RadioButton(
+                selected = selected,
+                onClick = if (enabled) onSelect else null,
+                enabled = enabled
             )
         }
     }

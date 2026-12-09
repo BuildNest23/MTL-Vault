@@ -143,7 +143,7 @@ data class VoiceCast(
 }
 
 /** Saves the voice cast of each novel on the phone. */
-class VoiceCastStore(context: android.content.Context, prefsName: String = "voice_cast") {
+class VoiceCastStore(context: android.content.Context, prefsName: String = PREFS_PHONE) {
     private val prefs = context.applicationContext.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE)
 
     fun load(novelId: String): VoiceCast = VoiceCast.fromJson(prefs.getString("cast_$novelId", null))
@@ -158,5 +158,27 @@ class VoiceCastStore(context: android.content.Context, prefsName: String = "voic
 
     fun clearAll() {
         prefs.edit().clear().apply()
+    }
+
+    companion object {
+        const val PREFS_PHONE = "voice_cast"
+        const val PREFS_OPENAI = "voice_cast_openai"
+        const val PREFS_GEMINI = "voice_cast_gemini"
+        const val PREFS_LEGACY_API = "voice_cast_api"
+
+        fun prefsNameForApi(apiType: String): String =
+            if (apiType == "gemini") PREFS_GEMINI else PREFS_OPENAI
+
+        fun deleteAllForNovel(context: android.content.Context, novelId: String) {
+            listOf(PREFS_PHONE, PREFS_OPENAI, PREFS_GEMINI, PREFS_LEGACY_API).forEach { name ->
+                VoiceCastStore(context, name).delete(novelId)
+            }
+        }
+
+        fun clearAllProviders(context: android.content.Context) {
+            listOf(PREFS_PHONE, PREFS_OPENAI, PREFS_GEMINI, PREFS_LEGACY_API).forEach { name ->
+                VoiceCastStore(context, name).clearAll()
+            }
+        }
     }
 }

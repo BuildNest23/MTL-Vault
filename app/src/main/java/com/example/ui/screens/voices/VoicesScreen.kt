@@ -107,14 +107,39 @@ fun VoicesScreen(
         ) {
             item {
                 Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "A line that starts with @Name: is spoken by that character, for example @Robin: \"Hello.\" " +
-                        "Mark each name Male or Female and set the two default voices, or pick a voice for a name yourself. " +
-                        "Characters with neither use the narrator's voice. " +
-                        "These voices apply to the phone voice (for example ToBe SAID), not to Edge voices.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("voices_provider_banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (state.isApiMode) {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        }
+                    )
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = "Editing cast for: ${state.activeEngineLabel}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (state.isEdgeActive) {
+                                "Edge neural voice is currently active. Character casts apply to Phone voice and Online voice API (Kokoro/OpenAI and Gemini each keep their own separate casts)."
+                            } else {
+                                "Phone voice, OpenAI / Kokoro, and Google Gemini each save their own character cast separately. " +
+                                    "Lines starting with @Name: use that character's voice."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
 
             item {

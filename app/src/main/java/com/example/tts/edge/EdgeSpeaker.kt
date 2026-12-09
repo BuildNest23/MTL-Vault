@@ -159,7 +159,8 @@ class EdgeSpeaker(
             }
 
             val params = Params(voice, rateString(rate), pitchString(pitch))
-            val extraSpeed = if (customSynth != null) rate else if (rate > 2f) rate / 2f else 1f
+            val extraSpeed = if (customSynth != null) rate.coerceIn(0.5f, 2.5f) else if (rate > 2f) rate / 2f else 1f
+            val extraPitch = if (customSynth != null) pitch.coerceIn(0.5f, 2.0f) else 1f
 
             // If this sentence was pre-warmed, take its ready player right now (before anything else
             // can replace it).
@@ -171,7 +172,7 @@ class EdgeSpeaker(
                     if (gen != generation.get()) return@launch
                     val handedOver = warm
                     warm = null
-                    play(file, id, gen, extraSpeed, callback, handedOver)
+                    play(file, id, gen, extraSpeed, extraPitch, callback, handedOver)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -496,6 +497,25 @@ class EdgeSpeaker(
         if (current != null) releasePlayer(current)
     }
 
+    /** Applies updated speed/pitch immediately to the currently playing sentence when supported. */
+    fun updatePlaybackParams(rate: Float, pitch: Float) {
+        val speed = if (customSynth != null) rate.coerceIn(0.5f, 2.5f) else if (rate > 2f) rate / 2f else 1f
+        val effectivePitch = if (customSynth != null) pitch.coerceIn(0.5f, 2.0f) else 1f
+        runOnMain {
+            val mp = player ?: return@runOnMain
+            try {
+                if (mp.isPlaying) {
+                    val params = mp.playbackParams
+                    params.speed = speed
+                    params.pitch = effectivePitch
+                    mp.playbackParams = params
+                }
+            } catch (_: Exception) {
+                // Next sentence will still apply the updated rate/pitch.
+            }
+        }
+    }
+
     /** Stops playback immediately. Safe to call at any time. */
     fun stop() {
         generation.incrementAndGet()
@@ -623,7 +643,7 @@ class EdgeSpeaker(
     // ------------------------------------------------------------------ playback
 
     private suspend fun play(
-        file: File, id: String, gen: Int, speed: Float, callback: Callback, warm: MediaPlayer? = null
+        file: File, id: String, gen: Int, speed: Float, pitch: Float, callback: Callback, warm: MediaPlayer? = null
     ) {
         if (gen != generation.get()) {
             warm?.let { releasePlayer(it) }
@@ -659,11 +679,14 @@ class EdgeSpeaker(
                     finish()
                 } else {
                     prepared.start()
-                    if (speed != 1f) {
+                    if (speed != 1f || pitch != 1f) {
                         try {
-                            prepared.playbackParams = prepared.playbackParams.setSpeed(speed)
+                            val params = prepared.playbackParams
+                            if (speed != 1f) params.speed = speed
+                            if (pitch != 1f) params.pitch = pitch
+                            prepared.playbackParams = params
                         } catch (e: Exception) {
-                            // Speed above the service maximum is optional; play at normal speed.
+                            // Player-side speed/pitch above hardware limits is optional; play normally.
                         }
                     }
                     callback.onStart(id)

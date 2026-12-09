@@ -6,10 +6,23 @@ data class GeminiVoice(val name: String, val trait: String)
 object GeminiVoices {
     const val DEFAULT = "Kore"
 
-    const val MODEL_FLASH = "gemini-3.8-flash-tts"
-    const val MODEL_FLASH_LITE = "gemini-3.8-flash-lite-tts"
+    const val MODEL_FLASH = "gemini-2.5-flash-preview-tts"
+    const val MODEL_PRO = "gemini-2.5-pro-preview-tts"
 
-    /** Google's prebuilt voice names. Add more here if Google adds some. */
+    /** Supported selectable Gemini 2.5 TTS models in order. */
+    val models: List<String> = listOf(MODEL_FLASH, MODEL_PRO)
+
+    /** Normalizes blank or legacy/invalid model names (such as old gemini-3.8-* values) to a valid model. */
+    fun normalizeModel(model: String?): String {
+        val trimmed = model?.trim().orEmpty()
+        return when (trimmed) {
+            MODEL_PRO -> MODEL_PRO
+            MODEL_FLASH -> MODEL_FLASH
+            else -> MODEL_FLASH
+        }
+    }
+
+    /** Google's prebuilt voice names. */
     val all: List<GeminiVoice> = listOf(
         GeminiVoice("Kore", "firm"),
         GeminiVoice("Puck", "upbeat"),
@@ -44,15 +57,16 @@ object GeminiVoices {
     )
 
     fun labelFor(name: String): String {
-        val n = name.ifBlank { DEFAULT }
-        val v = all.firstOrNull { it.name == n } ?: return n
+        val clean = name.substringBefore(STYLE_SEPARATOR).ifBlank { DEFAULT }
+        val v = all.firstOrNull { it.name == clean } ?: return clean
         return v.name + " (" + v.trait + ")"
     }
 
     fun modelLabel(model: String): String =
-        if (model == MODEL_FLASH_LITE) "Flash-Lite (cheaper, faster)" else "Flash (best quality)"
+        if (normalizeModel(model) == MODEL_PRO) "Gemini 2.5 Pro (studio quality)"
+        else "Gemini 2.5 Flash (fast, low cost)"
 
-    /** The voice id used inside the app can carry a delivery style: "Kore~whispering". */
+    /** The voice id used inside the app can carry a delivery style: "Kore~quiet and inward...". */
     const val STYLE_SEPARATOR = '~'
-    const val THOUGHT_STYLE = "quiet and inward, as if thinking to oneself"
+    const val THOUGHT_STYLE = "quiet, soft, and inward, as if thinking to oneself"
 }

@@ -38,7 +38,11 @@ data class VoicesUiState(
     val defaultMale: String = "",
     val defaultFemale: String = "",
     val rows: List<VoiceRow> = emptyList(),
-    val voices: List<TtsManager.PhoneVoiceInfo> = emptyList()
+    val voices: List<TtsManager.PhoneVoiceInfo> = emptyList(),
+    val activeEngineLabel: String = "Phone voice",
+    val isApiMode: Boolean = false,
+    val isEdgeActive: Boolean = false,
+    val apiType: String = "openai"
 )
 
 class VoicesViewModel(
@@ -49,8 +53,9 @@ class VoicesViewModel(
     private val settingsDataStore: SettingsDataStore? = null
 ) : ViewModel() {
 
-    /** While Gemini is the speech engine, voices here are Gemini voices and are saved separately. */
-    private var geminiMode = false
+    /** While an online API is the speech engine, voices here belong to that provider and are saved separately. */
+    private var apiMode = false
+    private var currentApiType = "openai"
     private var activeStore: VoiceCastStore = store
 
     private val _state = MutableStateFlow(VoicesUiState())
@@ -66,10 +71,18 @@ class VoicesViewModel(
     fun refresh() {
         viewModelScope.launch {
             _state.value = _state.value.copy(loading = true)
-            geminiMode = try {
-                settingsDataStore?.settingsFlow?.first()?.ttsEngine.let { it == "api" || it == "gemini" }
-            } catch (e: Exception) { false }
-            activeStore = if (geminiMode) ttsManager.apiCastStore else store
+            val currentSettings = try {
+                settingsDataStore?.settingsFlow?.first()
+            } catch (e: Exception) { null }
+            apiMode = currentSettings?.isApiEngine == true
+            currentApiType = currentSettings?.effectiveApiType ?: "openai"
+            val isEdgeActive = currentSettings?.ttsEngine == "edge"
+            val engineLabel = when {
+                apiMode && currentApiType == "gemini" -> "Google Gemini"
+                apiMode -> "OpenAI / Kokoro server"
+                else -> "Phone voice"
+            }
+            activeStore = if (apiMode) ttsManager.castStoreForApi(currentApiType) else store
             val novel = repository.getNovelByIdSync(novelId)
             val title = novel?.title ?: ""
             val (foundRaw, countsRaw) = repository.findSpeakers(novelId)
@@ -131,12 +144,16 @@ class VoicesViewModel(
                 defaultMale = cast.defaultMale,
                 defaultFemale = cast.defaultFemale,
                 rows = rows,
-                voices = if (geminiMode) apiVoiceList() else ttsManager.getPhoneVoices()
+                voices = if (apiMode) apiVoiceList(currentApiType) else ttsManager.getPhoneVoices(),
+                activeEngineLabel = engineLabel,
+                isApiMode = apiMode,
+                isEdgeActive = isEdgeActive,
+                apiType = currentApiType
             )
 
             // The speech engine may still be starting; try again a few times for its voice list
             var tries = 0
-            while (!geminiMode && _state.value.voices.isEmpty() && tries < 6) {
+            while (!apiMode && _state.value.voices.isEmpty() && tries < 6) {
                 delay(700)
                 _state.value = _state.value.copy(voices = ttsManager.getPhoneVoices())
                 tries++
@@ -201,16 +218,16 @@ class VoicesViewModel(
 
     /** Speaks a short sample with the given voice (blank = the narrator / normal voice). */
     fun preview(voiceName: String) {
-        if (geminiMode) {
+        if (apiMode) {
             ttsManager.previewApiVoice("Hello, this is how I sound when I speak.", voiceName.ifBlank { cast.narrator })
         } else {
             ttsManager.previewPhoneVoice("Hello, this is how I sound when I speak.", voiceName)
         }
     }
 
-    private suspend fun apiVoiceList(): List<TtsManager.PhoneVoiceInfo> =
+    private suspend fun apiVoiceList(type: String): List<TtsManager.PhoneVoiceInfo> =
         withContext(Dispatchers.IO) {
-            ttsManager.apiVoices().map { TtsManager.PhoneVoiceInfo(it, ttsManager.apiVoiceLabel(it)) }
+            ttsManager.apiVoices(type).map { TtsManager.PhoneVoiceInfo(it, ttsManager.apiVoiceLabel(it, type)) }
         }
 
     private fun save() {

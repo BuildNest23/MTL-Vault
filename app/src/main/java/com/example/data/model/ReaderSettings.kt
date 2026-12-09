@@ -25,9 +25,15 @@ data class ReaderSettings(
     val ttsEngine: String = "", // "" = phone voice, "edge" = Edge neural voices, "api" = online voice API
     val apiType: String = "openai", // "openai" (Kokoro and other OpenAI-style servers) or "gemini"
     val apiUrl: String = "", // server address for "openai", e.g. http://192.168.1.50:8880
-    val apiKey: String = "", // optional for home servers; never saved in backups
-    val apiModel: String = "", // "" = kokoro (openai) / gemini-3.8-flash-tts (gemini)
-    val apiVoice: String = "", // narrator voice; "" = the API's default
+    val apiKey: String = "", // active provider's key (kept for compatibility; never saved in backups)
+    val apiModel: String = "", // active provider's model
+    val apiVoice: String = "", // active provider's narrator voice; "" = the API's default
+    val openaiApiKey: String = "", // optional for home servers; never saved in backups
+    val openaiModel: String = "", // "" = kokoro
+    val openaiVoice: String = "", // narrator voice for OpenAI-compatible servers
+    val geminiApiKey: String = "", // Gemini API key; never saved in backups
+    val geminiModel: String = "", // "" = gemini-2.5-flash-preview-tts
+    val geminiVoice: String = "", // narrator voice for Gemini
     val phoneEngine: String = "", // package of the phone speech engine to use ("" = the system default)
     val edgeVoice: String = "",
     val edgeWifiOnly: Boolean = false, // download the whole chapter ahead only on Wi-Fi / unmetered networks
@@ -35,4 +41,36 @@ data class ReaderSettings(
     val replacementsEnabled: Boolean = true,
     val detailedLogging: Boolean = false,
     val splitLongParagraphs: String = "medium" // "off", "short", "medium", "long"
-)
+) {
+    /** True when the online voice API engine is selected (including legacy "gemini" value). */
+    val isApiEngine: Boolean
+        get() = ttsEngine == "api" || ttsEngine == "gemini"
+
+    /** Normalized online API provider: "gemini" or "openai". */
+    val effectiveApiType: String
+        get() = if (ttsEngine == "gemini" || apiType == "gemini") "gemini" else "openai"
+
+    fun activeApiKey(): String = if (effectiveApiType == "gemini") {
+        geminiApiKey.ifBlank { if (apiType == "gemini" || ttsEngine == "gemini") apiKey else "" }
+    } else {
+        openaiApiKey.ifBlank { if (apiType != "gemini") apiKey else "" }
+    }
+
+    fun activeApiModel(): String = if (effectiveApiType == "gemini") {
+        geminiModel.ifBlank { if (apiType == "gemini" || ttsEngine == "gemini") apiModel else "" }
+    } else {
+        openaiModel.ifBlank { if (apiType != "gemini") apiModel else "" }
+    }
+
+    fun activeApiVoice(): String = if (effectiveApiType == "gemini") {
+        geminiVoice.ifBlank { if (apiType == "gemini" || ttsEngine == "gemini") apiVoice else "" }
+    } else {
+        openaiVoice.ifBlank { if (apiType != "gemini") apiVoice else "" }
+    }
+
+    fun isActiveApiConfigured(): Boolean = if (effectiveApiType == "gemini") {
+        activeApiKey().isNotBlank()
+    } else {
+        apiUrl.isNotBlank()
+    }
+}

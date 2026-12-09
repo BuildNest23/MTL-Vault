@@ -428,8 +428,8 @@ fun ReaderScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val info = ttsInfoNow.value
-                val active = info.state == com.example.tts.TtsState.PLAYING || info.state == com.example.tts.TtsState.PAUSED
-                if (active && info.chapterId == chapterIdNow.value && paragraphCountNow.value > 0) {
+                val isPlaying = info.state == com.example.tts.TtsState.PLAYING
+                if (isPlaying && info.chapterId == chapterIdNow.value && paragraphCountNow.value > 0) {
                     val target = (info.currentChunkIndex + 1).coerceIn(0, paragraphCountNow.value + 1)
                     coroutineScope.launch { lazyListState.scrollToItem(target) }
                 }
@@ -1011,6 +1011,7 @@ fun ReaderScreen(
                 onRateChange = { viewModel.setTtsRate(it) },
                 onPitchChange = { viewModel.setTtsPitch(it) },
                 useEdge = settings.ttsEngine == "edge",
+                useApi = settings.isApiEngine,
                 edgeVoice = settings.edgeVoice,
                 onUseEdgeChange = { viewModel.setUseEdgeVoices(it) },
                 onEdgeVoiceChange = { viewModel.setEdgeVoice(it) },
@@ -1021,14 +1022,14 @@ fun ReaderScreen(
                 onClearEdgeCache = { viewModel.clearEdgeCache() },
                 loadEdgeCacheSize = { viewModel.edgeCacheSize() },
                 phoneVoice = settings.ttsVoice,
-                apiVoice = settings.apiVoice,
-                apiType = settings.apiType,
-                apiConfigured = if (settings.apiType == "gemini") settings.apiKey.isNotBlank() else settings.apiUrl.isNotBlank(),
+                apiVoice = settings.activeApiVoice(),
+                apiType = settings.effectiveApiType,
+                apiConfigured = settings.isActiveApiConfigured(),
                 onEngineChange = { viewModel.setEngine(it) },
                 onPhoneVoiceChange = { viewModel.setPhoneVoice(it) },
                 onApiVoiceChange = { viewModel.setApiVoice(it) },
                 loadPhoneVoices = { viewModel.phoneVoiceChoices() },
-                loadApiVoices = { viewModel.apiVoiceChoices() }
+                loadApiVoices = { viewModel.apiVoiceChoices(settings.effectiveApiType) }
             )
         }
 

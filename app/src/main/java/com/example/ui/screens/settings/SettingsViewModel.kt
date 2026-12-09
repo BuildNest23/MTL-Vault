@@ -39,6 +39,12 @@ sealed class SettingsEvent {
     data class ShowToast(val message: String) : SettingsEvent()
 }
 
+data class ApiTestStatus(
+    val testing: Boolean = false,
+    val success: Boolean? = null,
+    val message: String? = null
+)
+
 class SettingsViewModel(
     private val repository: NovelRepository,
     private val settingsDataStore: SettingsDataStore,
@@ -81,6 +87,9 @@ class SettingsViewModel(
 
     private val _logSizeText = MutableStateFlow("0 KB")
     val logSizeText: StateFlow<String> = _logSizeText.asStateFlow()
+
+    private val _apiTestStatus = MutableStateFlow(ApiTestStatus())
+    val apiTestStatus: StateFlow<ApiTestStatus> = _apiTestStatus.asStateFlow()
 
     private val _events = MutableSharedFlow<SettingsEvent>()
     val events: SharedFlow<SettingsEvent> = _events.asSharedFlow()
@@ -168,14 +177,81 @@ class SettingsViewModel(
         }
     }
 
-    fun updateApiType(type: String) { viewModelScope.launch { settingsDataStore.updateApiType(type) } }
+    fun updateApiType(type: String) {
+        _apiTestStatus.value = ApiTestStatus()
+        viewModelScope.launch { settingsDataStore.updateApiType(type) }
+    }
     fun updateApiUrl(url: String) { viewModelScope.launch { settingsDataStore.updateApiUrl(url) } }
     fun updateApiKey(key: String) { viewModelScope.launch { settingsDataStore.updateApiKey(key) } }
     fun updateApiModel(model: String) { viewModelScope.launch { settingsDataStore.updateApiModel(model) } }
     fun updateApiVoice(voice: String) { viewModelScope.launch { settingsDataStore.updateApiVoice(voice) } }
 
+    fun updateOpenAiApiKey(key: String) { viewModelScope.launch { settingsDataStore.updateOpenAiApiKey(key) } }
+    fun updateOpenAiModel(model: String) { viewModelScope.launch { settingsDataStore.updateOpenAiModel(model) } }
+    fun updateOpenAiVoice(voice: String) { viewModelScope.launch { settingsDataStore.updateOpenAiVoice(voice) } }
+    fun updateGeminiApiKey(key: String) { viewModelScope.launch { settingsDataStore.updateGeminiApiKey(key) } }
+    fun updateGeminiModel(model: String) { viewModelScope.launch { settingsDataStore.updateGeminiModel(model) } }
+    fun updateGeminiVoice(voice: String) { viewModelScope.launch { settingsDataStore.updateGeminiVoice(voice) } }
+
+    fun clearApiTestStatus() {
+        _apiTestStatus.value = ApiTestStatus()
+    }
+
     /** Voices the API offers (asks the server for OpenAI-style APIs). */
-    suspend fun apiVoices(): List<String> = ttsManager?.apiVoices() ?: emptyList()
+    suspend fun apiVoices(
+        type: String = settings.value.effectiveApiType,
+        urlOverride: String? = null,
+        keyOverride: String? = null
+    ): List<String> = ttsManager?.apiVoices(type, urlOverride, keyOverride) ?: emptyList()
+
+    /** Tests the active Online Voice API provider, saving any unsaved edits and playing a short sample. */
+    fun testApiConnection(
+        type: String,
+        url: String,
+        key: String,
+        model: String,
+        voice: String
+    ) {
+        if (_apiTestStatus.value.testing) return
+        val normalizedType = if (type == "gemini") "gemini" else "openai"
+        viewModelScope.launch {
+            _apiTestStatus.value = ApiTestStatus(testing = true, message = "Connecting and generating sample...")
+            // Persist current edits so the tested configuration is immediately ready for reading
+            if (normalizedType == "gemini") {
+                settingsDataStore.updateGeminiApiKey(key)
+                if (model.isNotBlank()) settingsDataStore.updateGeminiModel(model)
+                settingsDataStore.updateGeminiVoice(voice)
+            } else {
+                settingsDataStore.updateApiUrl(url)
+                settingsDataStore.updateOpenAiApiKey(key)
+                settingsDataStore.updateOpenAiModel(model)
+                settingsDataStore.updateOpenAiVoice(voice)
+            }
+            val manager = ttsManager
+            if (manager == null) {
+                _apiTestStatus.value = ApiTestStatus(testing = false, success = false, message = "Speech manager unavailable.")
+                return@launch
+            }
+            val result = manager.testApiConnection(
+                type = normalizedType,
+                url = url.trim(),
+                key = key.trim(),
+                model = model.trim(),
+                voice = voice.trim()
+            )
+            result.fold(
+                onSuccess = { summary ->
+                    _apiTestStatus.value = ApiTestStatus(testing = false, success = true, message = summary)
+                    _events.emit(SettingsEvent.ShowToast("Online voice test succeeded!"))
+                },
+                onFailure = { err ->
+                    val errMsg = err.message?.take(180) ?: "Connection failed."
+                    _apiTestStatus.value = ApiTestStatus(testing = false, success = false, message = errMsg)
+                    _events.emit(SettingsEvent.ShowToast("Voice test failed: $errMsg"))
+                }
+            )
+        }
+    }
 
     fun clearEdgeCache() {
         ttsManager?.clearEdgeCache()
@@ -370,8 +446,7 @@ class SettingsViewModel(
             if (appContext != null) {
                 withContext(Dispatchers.IO) {
                     CoverStorage.deleteAllCovers(appContext)
-                    VoiceCastStore(appContext).clearAll()
-                    VoiceCastStore(appContext, "voice_cast_api").clearAll()
+                    VoiceCastStore.clearAllProviders(appContext)
                 }
             }
             AppLogger.i("Settings", "resetAllData finished")

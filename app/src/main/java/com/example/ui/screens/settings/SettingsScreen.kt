@@ -23,9 +23,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -75,6 +77,7 @@ fun SettingsScreen(
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val logSize by viewModel.logSizeText.collectAsStateWithLifecycle()
     val appAppearance by viewModel.appAppearance.collectAsStateWithLifecycle()
+    val apiTestStatus by viewModel.apiTestStatus.collectAsStateWithLifecycle()
     var showResetDialog by remember { mutableStateOf(false) }
     var showClearLogDialog by remember { mutableStateOf(false) }
 
@@ -334,23 +337,31 @@ fun SettingsScreen(
                                 )
                             }
                             Switch(
-                                checked = settings.ttsEngine == "api" || settings.ttsEngine == "gemini",
+                                checked = settings.isApiEngine,
                                 onCheckedChange = { viewModel.updateUseApiVoices(it) },
                                 modifier = Modifier.testTag("settings_api_voices_switch")
                             )
                         }
 
-                        if (settings.ttsEngine == "api" || settings.ttsEngine == "gemini") {
-                            val isGemini = settings.apiType == "gemini"
+                        if (settings.isApiEngine) {
+                            val effectiveApiType = settings.effectiveApiType
+                            val isGemini = effectiveApiType == "gemini"
+                            val savedKey = settings.activeApiKey()
+                            val savedModel = settings.activeApiModel()
+                            val savedVoice = settings.activeApiVoice()
+
                             Spacer(modifier = Modifier.height(10.dp))
                             var typeMenuOpen by remember { mutableStateOf(false) }
                             Box {
                                 OutlinedButton(
                                     onClick = { typeMenuOpen = true },
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_api_type_button")
                                 ) {
-                                    Text("Type: " + if (isGemini) "Google Gemini" else "OpenAI-compatible (Kokoro, etc.)")
+                                    Text("Provider: " + if (isGemini) "Google Gemini" else "OpenAI-compatible (Kokoro, etc.)")
                                 }
                                 DropdownMenu(expanded = typeMenuOpen, onDismissRequest = { typeMenuOpen = false }) {
                                     DropdownMenuItem(
@@ -364,12 +375,12 @@ fun SettingsScreen(
                                 }
                             }
 
+                            var urlDraft by remember(settings.apiUrl) { mutableStateOf(settings.apiUrl) }
                             if (!isGemini) {
                                 Spacer(modifier = Modifier.height(10.dp))
-                                var urlDraft by remember(settings.apiUrl) { mutableStateOf(settings.apiUrl) }
                                 OutlinedTextField(
                                     value = urlDraft,
-                                    onValueChange = { urlDraft = it },
+                                    onValueChange = { urlDraft = it; viewModel.clearApiTestStatus() },
                                     label = { Text("Server address") },
                                     placeholder = { Text("http://192.168.1.50:8880") },
                                     singleLine = true,
@@ -390,93 +401,117 @@ fun SettingsScreen(
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
-                            var keyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
+                            var keyDraft by remember(effectiveApiType, savedKey) { mutableStateOf(savedKey) }
                             OutlinedTextField(
                                 value = keyDraft,
-                                onValueChange = { keyDraft = it },
-                                label = { Text(if (isGemini) "Gemini API key" else "API key (optional)") },
+                                onValueChange = { keyDraft = it; viewModel.clearApiTestStatus() },
+                                label = { Text(if (isGemini) "Gemini API key" else "Server API key (optional)") },
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 modifier = Modifier.fillMaxWidth().testTag("settings_api_key"),
                                 trailingIcon = {
-                                    if (keyDraft.trim() != settings.apiKey) {
-                                        TextButton(onClick = { viewModel.updateApiKey(keyDraft) }) { Text("Save") }
+                                    if (keyDraft.trim() != savedKey) {
+                                        TextButton(onClick = {
+                                            if (isGemini) viewModel.updateGeminiApiKey(keyDraft)
+                                            else viewModel.updateOpenAiApiKey(keyDraft)
+                                        }) { Text("Save") }
                                     }
                                 }
                             )
-                            if (isGemini && settings.apiKey.isBlank()) {
+                            if (isGemini && savedKey.isBlank()) {
                                 Text(
-                                    text = "Get a free key at aistudio.google.com, paste it and tap Save.",
+                                    text = "Get a key at aistudio.google.com, paste it above and tap Save. Stored separately from your OpenAI/Kokoro key.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error
                                 )
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
+                            var modelDraft by remember(effectiveApiType, savedModel) { mutableStateOf(savedModel) }
                             if (isGemini) {
                                 var modelMenuOpen by remember { mutableStateOf(false) }
                                 Box {
                                     OutlinedButton(
                                         onClick = { modelMenuOpen = true },
                                         shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("settings_gemini_model_button")
                                     ) {
-                                        Text("Model: " + GeminiVoices.modelLabel(settings.apiModel))
+                                        Text("Model: " + GeminiVoices.modelLabel(savedModel))
                                     }
                                     DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
-                                        listOf(GeminiVoices.MODEL_FLASH, GeminiVoices.MODEL_FLASH_LITE).forEach { m ->
+                                        GeminiVoices.models.forEach { m ->
                                             DropdownMenuItem(
                                                 text = { Text(GeminiVoices.modelLabel(m)) },
-                                                onClick = { viewModel.updateApiModel(m); modelMenuOpen = false }
+                                                onClick = {
+                                                    modelDraft = m
+                                                    viewModel.updateGeminiModel(m)
+                                                    viewModel.clearApiTestStatus()
+                                                    modelMenuOpen = false
+                                                }
                                             )
                                         }
                                     }
                                 }
                             } else {
-                                var modelDraft by remember(settings.apiModel) { mutableStateOf(settings.apiModel) }
                                 OutlinedTextField(
                                     value = modelDraft,
-                                    onValueChange = { modelDraft = it },
+                                    onValueChange = { modelDraft = it; viewModel.clearApiTestStatus() },
                                     label = { Text("Model") },
                                     placeholder = { Text("kokoro") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth().testTag("settings_api_model"),
                                     trailingIcon = {
-                                        if (modelDraft.trim() != settings.apiModel) {
-                                            TextButton(onClick = { viewModel.updateApiModel(modelDraft) }) { Text("Save") }
+                                        if (modelDraft.trim() != savedModel) {
+                                            TextButton(onClick = { viewModel.updateOpenAiModel(modelDraft) }) { Text("Save") }
                                         }
                                     }
                                 )
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
-                            var voiceDraft by remember(settings.apiVoice) { mutableStateOf(settings.apiVoice) }
+                            var voiceDraft by remember(effectiveApiType, savedVoice) { mutableStateOf(savedVoice) }
                             OutlinedTextField(
                                 value = voiceDraft,
-                                onValueChange = { voiceDraft = it },
+                                onValueChange = { voiceDraft = it; viewModel.clearApiTestStatus() },
                                 label = { Text("Narrator voice") },
                                 placeholder = { Text(if (isGemini) GeminiVoices.DEFAULT else "af_heart") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("settings_api_voice"),
                                 trailingIcon = {
-                                    if (voiceDraft.trim() != settings.apiVoice) {
-                                        TextButton(onClick = { viewModel.updateApiVoice(voiceDraft) }) { Text("Save") }
+                                    if (voiceDraft.trim() != savedVoice) {
+                                        TextButton(onClick = {
+                                            if (isGemini) viewModel.updateGeminiVoice(voiceDraft)
+                                            else viewModel.updateOpenAiVoice(voiceDraft)
+                                        }) { Text("Save") }
                                     }
                                 }
                             )
+                            Spacer(modifier = Modifier.height(8.dp))
                             var apiVoiceMenuOpen by remember { mutableStateOf(false) }
-                            var apiVoiceList by remember { mutableStateOf<List<String>?>(null) }
+                            var apiVoiceList by remember(effectiveApiType, urlDraft) { mutableStateOf<List<String>?>(null) }
                             val voiceScope = rememberCoroutineScope()
                             Box {
                                 OutlinedButton(
                                     onClick = {
                                         apiVoiceMenuOpen = true
-                                        voiceScope.launch { apiVoiceList = viewModel.apiVoices() }
+                                        voiceScope.launch {
+                                            apiVoiceList = viewModel.apiVoices(
+                                                type = effectiveApiType,
+                                                urlOverride = if (!isGemini) urlDraft.trim() else null,
+                                                keyOverride = if (!isGemini) keyDraft.trim() else null
+                                            )
+                                        }
                                     },
                                     shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp)
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_api_pick_voice_button")
                                 ) {
-                                    Text("Pick from the server's voices")
+                                    Text(if (isGemini) "Pick Gemini voice" else "Pick from server voices")
                                 }
                                 DropdownMenu(expanded = apiVoiceMenuOpen, onDismissRequest = { apiVoiceMenuOpen = false }) {
                                     val list = apiVoiceList
@@ -490,9 +525,11 @@ fun SettingsScreen(
                                     } else {
                                         list.forEach { v ->
                                             DropdownMenuItem(
-                                                text = { Text(v) },
+                                                text = { Text(if (isGemini) GeminiVoices.labelFor(v) else v) },
                                                 onClick = {
-                                                    viewModel.updateApiVoice(v)
+                                                    voiceDraft = v
+                                                    if (isGemini) viewModel.updateGeminiVoice(v)
+                                                    else viewModel.updateOpenAiVoice(v)
                                                     apiVoiceMenuOpen = false
                                                 }
                                             )
@@ -500,12 +537,65 @@ fun SettingsScreen(
                                     }
                                 }
                             }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val canTest = if (isGemini) keyDraft.isNotBlank() else urlDraft.isNotBlank()
+                            Button(
+                                onClick = {
+                                    viewModel.testApiConnection(
+                                        type = effectiveApiType,
+                                        url = urlDraft,
+                                        key = keyDraft,
+                                        model = modelDraft,
+                                        voice = voiceDraft
+                                    )
+                                },
+                                enabled = canTest && !apiTestStatus.testing,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_api_test_button")
+                            ) {
+                                if (apiTestStatus.testing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Testing voice...")
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Test voice & connection")
+                                }
+                            }
+                            if (!apiTestStatus.message.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                val statusColor = when (apiTestStatus.success) {
+                                    true -> MaterialTheme.colorScheme.primary
+                                    false -> MaterialTheme.colorScheme.error
+                                    null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = apiTestStatus.message.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = statusColor,
+                                    modifier = Modifier.testTag("settings_api_test_status")
+                                )
+                            }
+
                             Text(
-                                text = "Character voices: open a novel's Voices screen and pick a voice for each @Name. Those choices are kept separate from your phone voices." +
+                                text = "Kokoro/OpenAI and Google Gemini keep separate keys, voices, and per-novel character casts." +
                                     if (!isGemini) " Kokoro can also mix voices, e.g. af_bella+af_sky." else "",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 6.dp)
+                                modifier = Modifier.padding(top = 8.dp)
                             )
                         }
 

@@ -3,6 +3,8 @@ package com.example.tts.api
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -36,15 +38,27 @@ class OpenAiSpeechClient(
     }
 
     /** The server's base address without any /v1/... ending: "http://192.168.1.5:8880". */
-    private fun baseUrl(): String {
+    internal fun baseUrl(): String {
         var u = url().trim().trimEnd('/')
         if (u.isEmpty()) throw ApiSpeechException("No server address. Add it in Settings.")
-        if (!u.startsWith("http://") && !u.startsWith("https://")) u = "http://$u"
-        for (tail in listOf("/audio/speech", "/audio/voices", "/v1")) {
-            if (u.endsWith(tail)) u = u.removeSuffix(tail).trimEnd('/')
+        if (!u.startsWith("http://", ignoreCase = true) && !u.startsWith("https://", ignoreCase = true)) {
+            u = "http://$u"
         }
-        if (u.endsWith("/v1")) u = u.removeSuffix("/v1")
+        for (tail in listOf("/audio/speech", "/audio/voices", "/v1")) {
+            if (u.endsWith(tail, ignoreCase = true)) {
+                u = u.dropLast(tail.length).trimEnd('/')
+            }
+        }
+        if (u.endsWith("/v1", ignoreCase = true)) {
+            u = u.dropLast(3).trimEnd('/')
+        }
         return u
+    }
+
+    internal fun buildEndpoint(path: String): HttpUrl {
+        val base = baseUrl()
+        return (base + path).toHttpUrlOrNull()
+            ?: throw ApiSpeechException("Invalid server address. Check the URL in Settings.")
     }
 
     private fun Request.Builder.auth(): Request.Builder {
@@ -54,17 +68,18 @@ class OpenAiSpeechClient(
 
     /** Returns MP3 bytes for [text] spoken by [voice]. */
     suspend fun synthesize(text: String, voice: String): ByteArray = withContext(Dispatchers.IO) {
+        val endpoint = buildEndpoint("/v1/audio/speech")
         val body = JSONObject()
-            .put("model", model().ifBlank { "kokoro" })
+            .put("model", model().trim().ifBlank { "kokoro" })
             .put("input", text)
-            .put("voice", voice.substringBefore('~').ifBlank { "af_heart" })
+            .put("voice", voice.substringBefore('~').trim().ifBlank { "af_heart" })
             .put("response_format", "mp3")
             .toString()
         var attempt = 0
         var last: ApiSpeechException? = null
         while (true) {
             try {
-                return@withContext requestOnce(body)
+                return@withContext requestOnce(endpoint, body)
             } catch (e: ApiSpeechException) {
                 last = e
                 val code = e.httpCode
@@ -77,9 +92,9 @@ class OpenAiSpeechClient(
         throw last ?: ApiSpeechException("Speech request failed")
     }
 
-    private fun requestOnce(body: String): ByteArray {
+    private fun requestOnce(endpoint: HttpUrl, body: String): ByteArray {
         val request = Request.Builder()
-            .url(baseUrl() + "/v1/audio/speech")
+            .url(endpoint)
             .auth()
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
@@ -113,9 +128,14 @@ class OpenAiSpeechClient(
         }
     }
 
-    /** Voice names from the server (empty when it has no voice list). */
+    /** Voice names from the server (empty when it has no voice list or address is invalid). */
     suspend fun listVoices(): List<String> = withContext(Dispatchers.IO) {
-        val request = Request.Builder().url(baseUrl() + "/v1/audio/voices").auth().get().build()
+        val endpoint = try {
+            buildEndpoint("/v1/audio/voices")
+        } catch (e: ApiSpeechException) {
+            return@withContext emptyList()
+        }
+        val request = Request.Builder().url(endpoint).auth().get().build()
         try {
             http.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@withContext emptyList<String>()
@@ -131,18 +151,19 @@ class OpenAiSpeechClient(
         fun add(arr: JSONArray) {
             for (i in 0 until arr.length()) {
                 when (val v = arr.get(i)) {
-                    is String -> out.add(v)
+                    is String -> if (v.isNotBlank()) out.add(v.trim())
                     is JSONObject -> {
                         val n = v.optString("id").ifBlank { v.optString("name") }.ifBlank { v.optString("voice_id") }
-                        if (n.isNotBlank()) out.add(n)
+                        if (n.isNotBlank()) out.add(n.trim())
                     }
                 }
             }
         }
         try {
             val t = raw.trim()
-            if (t.startsWith("[")) add(JSONArray(t))
-            else {
+            if (t.startsWith("[")) {
+                add(JSONArray(t))
+            } else {
                 val o = JSONObject(t)
                 (o.optJSONArray("voices") ?: o.optJSONArray("data"))?.let { add(it) }
             }

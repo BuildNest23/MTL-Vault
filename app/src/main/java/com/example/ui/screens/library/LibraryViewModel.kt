@@ -306,8 +306,7 @@ class LibraryViewModel(
             repository.deleteNovel(novel.id)
             withContext(Dispatchers.IO) {
                 CoverStorage.deleteOwnCover(appContext, novel.coverUri)
-                VoiceCastStore(appContext).delete(novel.id)
-                VoiceCastStore(appContext, "voice_cast_api").delete(novel.id)
+                VoiceCastStore.deleteAllForNovel(appContext, novel.id)
             }
             evictNovelCoverCache(novel.coverUri)
             _events.emit(LibraryEvent.ShowToast("\"${novel.title}\" deleted."))
