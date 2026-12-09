@@ -1011,7 +1011,6 @@ fun ReaderScreen(
                 onRateChange = { viewModel.setTtsRate(it) },
                 onPitchChange = { viewModel.setTtsPitch(it) },
                 useEdge = settings.ttsEngine == "edge",
-                useGemini = settings.ttsEngine == "api" || settings.ttsEngine == "gemini",
                 edgeVoice = settings.edgeVoice,
                 onUseEdgeChange = { viewModel.setUseEdgeVoices(it) },
                 onEdgeVoiceChange = { viewModel.setEdgeVoice(it) },
@@ -1020,7 +1019,16 @@ fun ReaderScreen(
                 onEdgeWifiOnlyChange = { viewModel.setEdgeWifiOnly(it) },
                 onClearEdgeChapter = { viewModel.clearEdgeChapter() },
                 onClearEdgeCache = { viewModel.clearEdgeCache() },
-                loadEdgeCacheSize = { viewModel.edgeCacheSize() }
+                loadEdgeCacheSize = { viewModel.edgeCacheSize() },
+                phoneVoice = settings.ttsVoice,
+                apiVoice = settings.apiVoice,
+                apiType = settings.apiType,
+                apiConfigured = if (settings.apiType == "gemini") settings.apiKey.isNotBlank() else settings.apiUrl.isNotBlank(),
+                onEngineChange = { viewModel.setEngine(it) },
+                onPhoneVoiceChange = { viewModel.setPhoneVoice(it) },
+                onApiVoiceChange = { viewModel.setApiVoice(it) },
+                loadPhoneVoices = { viewModel.phoneVoiceChoices() },
+                loadApiVoices = { viewModel.apiVoiceChoices() }
             )
         }
 

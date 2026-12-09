@@ -555,6 +555,27 @@ class ReaderViewModel(
         }
     }
 
+    /** "" = phone voice, "edge" = Edge neural, "api" = online voice API. */
+    fun setEngine(engine: String) {
+        viewModelScope.launch { settingsDataStore.updateTtsEngine(engine) }
+    }
+
+    fun setPhoneVoice(voice: String) {
+        ttsManager.setVoice(voice)
+        viewModelScope.launch { settingsDataStore.updateTtsVoice(voice) }
+    }
+
+    fun setApiVoice(voice: String) {
+        viewModelScope.launch { settingsDataStore.updateApiVoice(voice) }
+    }
+
+    fun phoneVoiceChoices(): List<Pair<String, String>> =
+        ttsManager.getPhoneVoices().map { it.name to it.label }
+
+    suspend fun apiVoiceChoices(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        ttsManager.apiVoices().map { it to ttsManager.apiVoiceLabel(it) }
+    }
+
     fun setEdgeWifiOnly(enabled: Boolean) {
         ttsManager.setEdgeWifiOnly(enabled)
         viewModelScope.launch {

@@ -3,6 +3,10 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -98,7 +102,18 @@ fun TtsPlayerBar(
     onEdgeWifiOnlyChange: (Boolean) -> Unit = {},
     onClearEdgeChapter: () -> Unit = {},
     onClearEdgeCache: () -> Unit = {},
-    loadEdgeCacheSize: suspend () -> Long = { 0L }
+    loadEdgeCacheSize: suspend () -> Long = { 0L },
+    phoneVoice: String = "",
+    apiVoice: String = "",
+    apiType: String = "openai",
+    apiConfigured: Boolean = false,
+    onEngineChange: (String) -> Unit = {},
+    onPhoneVoiceChange: (String) -> Unit = {},
+    onApiVoiceChange: (String) -> Unit = {},
+    /** Phone voices as (name, label) pairs. */
+    loadPhoneVoices: () -> List<Pair<String, String>> = { emptyList() },
+    /** Voices of the online API as (name, label) pairs. May ask a server, so it is a suspend call. */
+    loadApiVoices: suspend () -> List<Pair<String, String>> = { emptyList() }
 ) {
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showEdgeSheet by remember { mutableStateOf(false) }
@@ -291,13 +306,84 @@ fun TtsPlayerBar(
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
             containerColor = MaterialTheme.colorScheme.surface
         ) {
+            // false = main window (active engine, voice, speed, sleep); true = second window (engine switches)
+            var enginePage by remember { mutableStateOf(false) }
+            val engineKey = if (useEdge) "edge" else if (useGemini) "api" else ""
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp)
+                    .pointerInput(enginePage) {
+                        var total = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { total = 0f },
+                            onHorizontalDrag = { _, dx -> total += dx },
+                            onDragEnd = {
+                                if (total < -120f && !enginePage) enginePage = true
+                                else if (total > 120f && enginePage) enginePage = false
+                            }
+                        )
+                    }
             ) {
+                if (enginePage) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { enginePage = false }, modifier = Modifier.testTag("tts_engines_back")) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                        Column {
+                            Text(
+                                text = "Voice engines",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Only one is on at a time",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 520.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        EngineSwitchCard(
+                            title = "Edge neural voice",
+                            subtitle = "Natural neural voices over internet",
+                            selected = engineKey == "edge",
+                            enabled = true,
+                            tag = "tts_engine_edge",
+                            onSelected = { onEngineChange("edge") },
+                            onDeselected = { onEngineChange("") }
+                        )
+                        EngineSwitchCard(
+                            title = "Online voice API",
+                            subtitle = if (apiConfigured)
+                                (if (apiType == "gemini") "Google Gemini" else "Your own speech server (Kokoro, etc.)")
+                            else "Not set up yet. Add the server or key in Settings first.",
+                            selected = engineKey == "api",
+                            enabled = apiConfigured,
+                            tag = "tts_engine_api",
+                            onSelected = { onEngineChange("api") },
+                            onDeselected = { onEngineChange("") }
+                        )
+                        EngineSwitchCard(
+                            title = "Phone voice",
+                            subtitle = "Your phone's own speech engine. Works offline.",
+                            selected = engineKey == "",
+                            enabled = true,
+                            tag = "tts_engine_phone",
+                            onSelected = { onEngineChange("") },
+                            onDeselected = {}
+                        )
+                    }
+                } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -335,7 +421,7 @@ fun TtsPlayerBar(
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                // Edge Neural Voice Toggle + Picker
+                // Active engine + its voice picker; the switches are on the second window
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
@@ -350,40 +436,59 @@ fun TtsPlayerBar(
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                 Text(
-                                    text = "Edge neural voice",
+                                    text = when (engineKey) {
+                                        "edge" -> "Edge neural voice"
+                                        "api" -> if (apiType == "gemini") "Online API (Gemini)" else "Online API (your server)"
+                                        else -> "Phone voice"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Natural neural voices over internet",
+                                    text = if (engineKey == "") "Speaking offline with your phone" else "Speaking over internet",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            Switch(
-                                checked = useEdge,
-                                onCheckedChange = onUseEdgeChange,
-                                modifier = Modifier.testTag("tts_edge_switch")
-                            )
+                            TextButton(
+                                onClick = { enginePage = true },
+                                modifier = Modifier.testTag("tts_engines_open")
+                            ) { Text("Engines  >") }
                         }
 
-                        if (useEdge) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            var voiceMenuOpen by remember { mutableStateOf(false) }
-                            Box(modifier = Modifier.fillMaxWidth()) {
-                                OutlinedButton(
-                                    onClick = { voiceMenuOpen = true },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 46.dp)
-                                ) {
-                                    Text("Voice: " + EdgeVoices.labelFor(edgeVoice))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        var voiceMenuOpen by remember { mutableStateOf(false) }
+                        var loadedVoices by remember(engineKey, voiceMenuOpen) { mutableStateOf<List<Pair<String, String>>?>(null) }
+                        LaunchedEffect(voiceMenuOpen, engineKey) {
+                            if (voiceMenuOpen) {
+                                loadedVoices = when (engineKey) {
+                                    "api" -> loadApiVoices()
+                                    "" -> loadPhoneVoices()
+                                    else -> emptyList()
                                 }
-                                DropdownMenu(
-                                    expanded = voiceMenuOpen,
-                                    onDismissRequest = { voiceMenuOpen = false }
-                                ) {
+                            }
+                        }
+                        val currentVoiceLabel = when (engineKey) {
+                            "edge" -> EdgeVoices.labelFor(edgeVoice)
+                            "api" -> apiVoice.ifBlank { "Default" }
+                            else -> phoneVoice.ifBlank { "Default" }
+                        }
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = { voiceMenuOpen = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 46.dp)
+                                    .testTag("tts_voice_button")
+                            ) {
+                                Text("Voice: $currentVoiceLabel")
+                            }
+                            DropdownMenu(
+                                expanded = voiceMenuOpen,
+                                onDismissRequest = { voiceMenuOpen = false }
+                            ) {
+                                if (engineKey == "edge") {
                                     EdgeVoices.all.forEach { voice ->
                                         DropdownMenuItem(
                                             text = { Text(voice.label) },
@@ -392,6 +497,33 @@ fun TtsPlayerBar(
                                                 voiceMenuOpen = false
                                             }
                                         )
+                                    }
+                                } else {
+                                    val list = loadedVoices
+                                    DropdownMenuItem(
+                                        text = { Text("Default") },
+                                        onClick = {
+                                            if (engineKey == "api") onApiVoiceChange("") else onPhoneVoiceChange("")
+                                            voiceMenuOpen = false
+                                        }
+                                    )
+                                    if (list == null) {
+                                        DropdownMenuItem(text = { Text("Loading...") }, onClick = {})
+                                    } else if (list.isEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text("No voices found") },
+                                            onClick = { voiceMenuOpen = false }
+                                        )
+                                    } else {
+                                        list.forEach { (name, label) ->
+                                            DropdownMenuItem(
+                                                text = { Text(label) },
+                                                onClick = {
+                                                    if (engineKey == "api") onApiVoiceChange(name) else onPhoneVoiceChange(name)
+                                                    voiceMenuOpen = false
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -533,6 +665,7 @@ fun TtsPlayerBar(
                         modifier = Modifier.testTag("sleep_chapter_end")
                     )
                 }
+                } // end of main window
             }
         }
     }
@@ -547,5 +680,47 @@ fun TtsPlayerBar(
             loadCacheSize = loadEdgeCacheSize,
             onDismiss = { showEdgeSheet = false }
         )
+    }
+}
+
+
+/** One engine on the "Voice engines" window: a card with a switch. Turning the selected one off goes back to [onDeselected]. */
+@Composable
+private fun EngineSwitchCard(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onSelected: () -> Unit,
+    onDeselected: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = if (selected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = selected,
+                enabled = enabled,
+                onCheckedChange = { on -> if (on) onSelected() else onDeselected() },
+                modifier = Modifier.testTag(tag)
+            )
+        }
     }
 }
