@@ -561,7 +561,7 @@ class ReaderViewModel(
     }
 
     fun setPhoneVoice(voice: String) {
-        ttsManager.setVoice(voice)
+        ttsManager.changePhoneVoiceNow(voice)
         viewModelScope.launch { settingsDataStore.updateTtsVoice(voice) }
     }
 
@@ -572,9 +572,8 @@ class ReaderViewModel(
     fun phoneVoiceChoices(): List<Pair<String, String>> =
         ttsManager.getPhoneVoices().map { it.name to it.label }
 
-    suspend fun apiVoiceChoices(apiType: String? = null): List<Pair<String, String>> = withContext(Dispatchers.IO) {
-        val type = apiType ?: settings.value.effectiveApiType
-        ttsManager.apiVoices(type).map { it to ttsManager.apiVoiceLabel(it, type) }
+    suspend fun apiVoiceChoices(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        ttsManager.apiVoices().map { it to ttsManager.apiVoiceLabel(it) }
     }
 
     fun setEdgeWifiOnly(enabled: Boolean) {
