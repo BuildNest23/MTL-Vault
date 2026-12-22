@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import androidx.room.Upsert
 import com.example.data.database.entities.AudioBookEntity
 import com.example.data.database.entities.AudioBookmarkEntity
 import com.example.data.database.entities.AudioChapterEntity
@@ -54,7 +55,7 @@ abstract class AudioDao {
     abstract fun observeContinueBook(): Flow<AudioBookEntity?>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
-    abstract suspend fun insertBook(book: AudioBookEntity)
+    abstract suspend fun insertBook(book: AudioBookEntity): Long
 
     @Query("DELETE FROM audio_books WHERE id = :id")
     abstract suspend fun deleteBook(id: String)
@@ -125,7 +126,7 @@ abstract class AudioDao {
     @Query("SELECT * FROM audio_files WHERE bookId = :bookId ORDER BY orderIndex ASC")
     abstract fun observeFiles(bookId: String): Flow<List<AudioFileEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     abstract suspend fun insertFiles(files: List<AudioFileEntity>)
 
     /** Used by Re-link when a file was moved: point the row at the new location. */
@@ -243,11 +244,27 @@ abstract class AudioDao {
     @Query("DELETE FROM audio_listening WHERE bookId NOT IN (SELECT id FROM audio_books)")
     abstract suspend fun deleteOrphanedListening(): Int
 
+    @Query("DELETE FROM audio_listening")
+    abstract suspend fun deleteAllListening()
+
+    @Query("DELETE FROM audio_bookmarks")
+    abstract suspend fun deleteAllBookmarks()
+
+    @Query("DELETE FROM audio_chapters")
+    abstract suspend fun deleteAllChapters()
+
+    @Query("DELETE FROM audio_files")
+    abstract suspend fun deleteAllFiles()
+
+    @Query("DELETE FROM audio_books")
+    abstract suspend fun deleteAllBooks()
+
     // ------------------------------------------------------- Combined changes
 
     /**
      * Saves a brand-new book together with its files and chapters in one step, so a failure
-     * half-way never leaves a book with no chapters.
+     * half-way never leaves a book with no chapters. Bails if the book row already existed
+     * so duplicate imports cannot append duplicate children.
      */
     @Transaction
     open suspend fun insertBookWithContents(
@@ -255,7 +272,7 @@ abstract class AudioDao {
         files: List<AudioFileEntity>,
         chapters: List<AudioChapterEntity>
     ) {
-        insertBook(book)
+        if (insertBook(book) == -1L) return
         insertFiles(files)
         insertChapters(chapters)
     }
@@ -275,5 +292,81 @@ abstract class AudioDao {
     open suspend fun deleteBookAndStats(bookId: String) {
         deleteListeningForBook(bookId)
         deleteBook(bookId)
+    }
+
+    /** Clears all audiobook tables in one atomic transaction. */
+    @Transaction
+    open suspend fun deleteAllAudioData() {
+        deleteAllListening()
+        deleteAllBookmarks()
+        deleteAllChapters()
+        deleteAllFiles()
+        deleteAllBooks()
+    }
+
+    /**
+     * Atomically updates a file's duration, recomputes the book's total duration, and clamps
+     * or drops chapters that extend past the new end of the file.
+     */
+    @Transaction
+    open suspend fun correctFileDuration(
+        bookId: String,
+        fileId: String,
+        durationMs: Long,
+        now: Long
+    ) {
+        updateFileDuration(fileId, durationMs)
+        val files = getFiles(bookId)
+        updateTotalDuration(bookId, files.sumOf { it.durationMs }, now)
+        val chapters = getChapters(bookId)
+        val updated = com.example.data.repository.AudioRepository.adjustChaptersForFileDuration(
+            chapters = chapters,
+            fileId = fileId,
+            durationMs = durationMs
+        )
+        if (updated != null) {
+            replaceChapters(bookId, updated)
+        }
+    }
+
+    /** Atomically splits the chapter containing [positionMs] in two. */
+    @Transaction
+    open suspend fun addChapterAt(
+        bookId: String,
+        fileId: String,
+        positionMs: Long,
+        title: String,
+        newId: String
+    ): Boolean {
+        val chapters = getChapters(bookId)
+        val resolvedTitle = title.trim().ifEmpty { "Chapter ${chapters.size + 1}" }
+        val updated = com.example.data.repository.AudioRepository.insertChapterAt(
+            chapters = chapters,
+            fileId = fileId,
+            positionMs = positionMs,
+            title = resolvedTitle,
+            newId = newId
+        ) ?: return false
+        replaceChapters(bookId, updated)
+        return true
+    }
+
+    /** Atomically removes a chapter by merging its time into a neighboring chapter. */
+    @Transaction
+    open suspend fun removeChapter(bookId: String, chapterId: String): Boolean {
+        val chapters = getChapters(bookId)
+        val updated = com.example.data.repository.AudioRepository.removeChapterMerging(chapters, chapterId)
+            ?: return false
+        replaceChapters(bookId, updated)
+        return true
+    }
+
+    /** Atomically promotes a bookmark into a new chapter boundary. */
+    @Transaction
+    open suspend fun bookmarkToChapter(bookmarkId: String, title: String, newId: String): Boolean {
+        val bookmark = getBookmark(bookmarkId) ?: return false
+        val file = getFiles(bookmark.bookId).firstOrNull { it.orderIndex == bookmark.fileIndex }
+            ?: return false
+        return addChapterAt(bookmark.bookId, file.id, bookmark.positionMs, title, newId)
     }
 }

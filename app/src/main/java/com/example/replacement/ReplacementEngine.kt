@@ -27,17 +27,15 @@ object ReplacementEngine {
     const val LARGE_TEXT_THRESHOLD = 500_000
     private const val CHUNK_SIZE = 250_000
 
-    private val DANGEROUS_REGEX_PATTERNS = listOf(
-        // Nested quantifiers like (a+)+, (a*)*, (.*)+, (a+){2,}
-        Regex("""\([^()]*(\+|\*|\{[0-9]+,?[0-9]*\})[^()]*\)\s*(\+|\*|\{[0-9]+,?[0-9]*\})"""),
-        // Wildcard groups with repetition like (.*a){2,}, (.*)+
-        Regex("""\([^()]*\.[*+][^()]*\)\s*(\+|\*|\{[0-9]+,?[0-9]*\})"""),
-        // Alternation with quantifiers inside and outside like (a|b+)*, (a+|b)*
-        Regex("""\([^()]*\|[^()]*[*+][^()]*\)\s*[*+]"""),
-        Regex("""\([^()]*[*+][^()]*\|[^()]*\)\s*[*+]"""),
-        // Consecutive quantifiers like a++, a**
-        Regex("""(\+|\*|\{[0-9]+,?[0-9]*\})\s*(\+|\*|\{[0-9]+,?[0-9]*\})""")
+    private val KNOWN_FLAGS = setOf(
+        "cs", "case", "casesensitive",
+        "nww", "any", "sub", "substring", "partial",
+        "ww", "whole", "wholeword",
+        "re", "regex"
     )
+    private val FLAG_SPLIT_REGEX = Regex("[\\s,]+")
+    private val EXCESSIVE_NEWLINES_REGEX = Regex("\n{3,}")
+    private val ZERO_WIDTH_REGEX = Regex("[\u200B-\u200D\uFEFF]")
 
     // In-memory LRU cache for parsed rules
     private val parsedRulesCache = object : LinkedHashMap<String, List<ReplacementRule>>(32, 0.75f, true) {
@@ -75,13 +73,184 @@ object ReplacementEngine {
         contentCache.keys.removeAll { it.chapterId == chapterId }
     }
 
+    private class GroupTracker(
+        var hasQuantifier: Boolean = false,
+        var hasAlternation: Boolean = false,
+        var hasBackref: Boolean = false
+    )
+
+    /**
+     * Checks whether a regex pattern is free of common ReDoS (catastrophic backtracking) hazards:
+     * - Nested quantifiers across arbitrary group depth, e.g. `(a+)+`, `((a+))+`, `(.*a){2,}`
+     * - Quantified alternations, e.g. `(a|a)+`, `(a|b+)*`
+     * - Repeated backreferences, e.g. `(.+)\1+` or backreference inside a quantified group
+     * - Consecutive unescaped quantifiers (preserving escaped literal quantifiers like `\*+`, `\++`)
+     */
     fun isSafeRegex(pattern: String): Boolean {
         if (pattern.isBlank()) return false
-        for (dangerous in DANGEROUS_REGEX_PATTERNS) {
-            if (dangerous.containsMatchIn(pattern)) {
-                return false
+
+        val stack = ArrayDeque<GroupTracker>()
+        val len = pattern.length
+        var i = 0
+        var inCharClass = false
+        var lastTokenWasQuantifier = false
+        var lastTokenWasBackref = false
+
+        fun parseBraceQuantifier(startIdx: Int): Pair<Int, Boolean>? {
+            // Parses {m}, {m,}, or {m,n}. Returns (endIdxExclusive, canRepeatMoreThanOnce) or null.
+            if (startIdx >= len || pattern[startIdx] != '{') return null
+            var j = startIdx + 1
+            val mStart = j
+            while (j < len && pattern[j] in '0'..'9') j++
+            if (j == mStart || j >= len) return null
+            val m = pattern.substring(mStart, j).toIntOrNull() ?: return null
+            return when (pattern[j]) {
+                '}' -> Pair(j + 1, m > 1)
+                ',' -> {
+                    j++
+                    val nStart = j
+                    while (j < len && pattern[j] in '0'..'9') j++
+                    if (j >= len || pattern[j] != '}') return null
+                    val unboundedOrMulti = if (j == nStart) true else (pattern.substring(nStart, j).toIntOrNull() ?: 2) > 1
+                    Pair(j + 1, unboundedOrMulti)
+                }
+                else -> null
             }
         }
+
+        while (i < len) {
+            val c = pattern[i]
+            if (c == '\\') {
+                if (i + 1 >= len) return false
+                val next = pattern[i + 1]
+                lastTokenWasQuantifier = false
+                if (!inCharClass && next in '1'..'9') {
+                    lastTokenWasBackref = true
+                    stack.lastOrNull()?.hasBackref = true
+                    i += 2
+                } else if (!inCharClass && next == 'k' && i + 2 < len && pattern[i + 2] == '<') {
+                    val close = pattern.indexOf('>', i + 3)
+                    if (close == -1) return false
+                    lastTokenWasBackref = true
+                    stack.lastOrNull()?.hasBackref = true
+                    i = close + 1
+                } else {
+                    // Escaped literal such as \* or \+ — NOT a quantifier
+                    lastTokenWasBackref = false
+                    i += 2
+                }
+                continue
+            }
+
+            if (inCharClass) {
+                if (c == ']') inCharClass = false
+                i++
+                continue
+            }
+
+            when (c) {
+                '[' -> {
+                    inCharClass = true
+                    lastTokenWasQuantifier = false
+                    lastTokenWasBackref = false
+                    // A ']' immediately after '[' or '[^' is literal in Java regex
+                    i++
+                    if (i < len && pattern[i] == '^') i++
+                    if (i < len && pattern[i] == ']') i++
+                }
+                '(' -> {
+                    stack.addLast(GroupTracker())
+                    lastTokenWasQuantifier = false
+                    lastTokenWasBackref = false
+                    i++
+                }
+                ')' -> {
+                    val closed = if (stack.isNotEmpty()) stack.removeLast() else null
+                    i++
+                    // Check if a repeating quantifier immediately follows this group
+                    var k = i
+                    while (k < len && pattern[k].isWhitespace()) k++
+                    val groupQuantifier = when {
+                        k < len && (pattern[k] == '+' || pattern[k] == '*') -> Pair(k + 1, true)
+                        k < len && pattern[k] == '{' -> parseBraceQuantifier(k)
+                        else -> null
+                    }
+                    if (groupQuantifier != null && closed != null) {
+                        val (_, canRepeat) = groupQuantifier
+                        if (canRepeat && (closed.hasQuantifier || closed.hasAlternation || closed.hasBackref)) {
+                            return false
+                        }
+                    }
+                    if (closed != null) {
+                        val parent = stack.lastOrNull()
+                        if (parent != null) {
+                            if (closed.hasQuantifier || groupQuantifier != null) parent.hasQuantifier = true
+                            if (closed.hasBackref) parent.hasBackref = true
+                        }
+                    }
+                    if (groupQuantifier != null) {
+                        i = groupQuantifier.first
+                        lastTokenWasQuantifier = true
+                    } else {
+                        lastTokenWasQuantifier = false
+                    }
+                    lastTokenWasBackref = false
+                }
+                '|' -> {
+                    stack.lastOrNull()?.hasAlternation = true
+                    lastTokenWasQuantifier = false
+                    lastTokenWasBackref = false
+                    i++
+                }
+                '+', '*' -> {
+                    if (lastTokenWasQuantifier) {
+                        if (c == '+') {
+                            // Single possessive modifier (e.g. a++, a*+, a{1,5}+) prevents backtracking
+                            lastTokenWasQuantifier = false
+                            lastTokenWasBackref = false
+                            i++
+                            continue
+                        }
+                        return false
+                    }
+                    if (lastTokenWasBackref) return false
+                    stack.lastOrNull()?.hasQuantifier = true
+                    lastTokenWasQuantifier = true
+                    lastTokenWasBackref = false
+                    i++
+                }
+                '?' -> {
+                    // Lazy modifier after + / * / {...} (e.g. .*?, .+?) is safe; standalone ? is non-repeating
+                    lastTokenWasQuantifier = false
+                    lastTokenWasBackref = false
+                    i++
+                }
+                '{' -> {
+                    val parsed = parseBraceQuantifier(i)
+                    if (parsed != null) {
+                        val (endIdx, canRepeat) = parsed
+                        if (lastTokenWasQuantifier) return false
+                        if (lastTokenWasBackref && canRepeat) return false
+                        if (canRepeat) stack.lastOrNull()?.hasQuantifier = true
+                        lastTokenWasQuantifier = true
+                        lastTokenWasBackref = false
+                        i = endIdx
+                    } else {
+                        lastTokenWasQuantifier = false
+                        lastTokenWasBackref = false
+                        i++
+                    }
+                }
+                else -> {
+                    if (!c.isWhitespace()) {
+                        lastTokenWasQuantifier = false
+                        lastTokenWasBackref = false
+                    }
+                    i++
+                }
+            }
+        }
+
         return try {
             Pattern.compile(pattern)
             true
@@ -102,9 +271,9 @@ object ReplacementEngine {
         // 1. Convert \r\n and \r to \n
         var s = text.replace("\r\n", "\n").replace('\r', '\n')
         // 2. Collapse 3+ consecutive newlines to 2 (\n\n)
-        s = s.replace(Regex("\n{3,}"), "\n\n")
+        s = s.replace(EXCESSIVE_NEWLINES_REGEX, "\n\n")
         // 3. Strip zero-width characters (U+200B..U+200D, U+FEFF)
-        s = s.replace(Regex("[\u200B-\u200D\uFEFF]"), "")
+        s = s.replace(ZERO_WIDTH_REGEX, "")
         // 4. Replace non-breaking space (U+00A0) with standard space
         s = s.replace('\u00A0', ' ')
         return s
@@ -137,49 +306,58 @@ object ReplacementEngine {
             var isRegex = false
             var rest = line
 
-            // Check for flags like [cs], [nww], [re], [regex], [cs,nww]
+            // Only consume a leading [...] block when every token inside is a recognized flag
+            // so LitRPG tags like `[System] => System` and regex classes like `[re] [0-9]+ => NUM` remain intact.
             while (rest.startsWith("[")) {
                 val closeIdx = rest.indexOf(']')
-                if (closeIdx > 0) {
+                if (closeIdx > 1) {
                     val flagStr = rest.substring(1, closeIdx).lowercase()
-                    val flags = flagStr.split(Regex("[\\s,]+")).filter { it.isNotBlank() }
-                    for (f in flags) {
-                        when (f) {
-                            "cs", "case", "casesensitive" -> cs = true
-                            "nww", "any", "sub", "substring", "partial" -> ww = false
-                            "ww", "whole", "wholeword" -> ww = true
-                            "re", "regex" -> isRegex = true
+                    val flags = flagStr.split(FLAG_SPLIT_REGEX).filter { it.isNotBlank() }
+                    if (flags.isNotEmpty() && flags.all { it in KNOWN_FLAGS }) {
+                        for (f in flags) {
+                            when (f) {
+                                "cs", "case", "casesensitive" -> cs = true
+                                "nww", "any", "sub", "substring", "partial" -> ww = false
+                                "ww", "whole", "wholeword" -> ww = true
+                                "re", "regex" -> isRegex = true
+                            }
                         }
+                        rest = rest.substring(closeIdx + 1).trim()
+                    } else {
+                        break
                     }
-                    rest = rest.substring(closeIdx + 1).trim()
                 } else {
                     break
                 }
             }
 
-            // Find separator: "=>", "->", or "="
+            // Find separator: prefer "=>" and "->" over "=" so patterns containing "=" (e.g. "A = B => C") split cleanly
             var sepIdx = -1
             var sepLen = 0
-            if (isRegex) {
-                // Regex rules may contain "=" inside lookarounds such as (?=...) or (?<=...)
-                var k = 0
-                while (k < rest.length) {
-                    if (rest.startsWith("=>", k) || rest.startsWith("->", k)) {
-                        sepIdx = k; sepLen = 2; break
-                    }
-                    if (rest[k] == '=') {
-                        val isLookaround = (k >= 2 && rest.regionMatches(k - 2, "(?", 0, 2)) ||
-                            (k >= 3 && rest.regionMatches(k - 3, "(?<", 0, 3))
-                        if (!isLookaround) { sepIdx = k; sepLen = 1; break }
-                    }
-                    k++
+            for (sep in listOf("=>", "->")) {
+                val idx = rest.indexOf(sep)
+                if (idx >= 0 && (sepIdx == -1 || idx < sepIdx)) {
+                    sepIdx = idx
+                    sepLen = sep.length
                 }
-            } else {
-                for (sep in listOf("=>", "->", "=")) {
-                    val idx = rest.indexOf(sep)
-                    if (idx >= 0 && (sepIdx == -1 || idx < sepIdx)) {
+            }
+            if (sepIdx < 0) {
+                if (isRegex) {
+                    // Regex rules may contain "=" inside lookarounds such as (?=...) or (?<=...)
+                    var k = 0
+                    while (k < rest.length) {
+                        if (rest[k] == '=') {
+                            val isLookaround = (k >= 2 && rest.regionMatches(k - 2, "(?", 0, 2)) ||
+                                (k >= 3 && rest.regionMatches(k - 3, "(?<", 0, 3))
+                            if (!isLookaround) { sepIdx = k; sepLen = 1; break }
+                        }
+                        k++
+                    }
+                } else {
+                    val idx = rest.indexOf('=')
+                    if (idx >= 0) {
                         sepIdx = idx
-                        sepLen = sep.length
+                        sepLen = 1
                     }
                 }
             }

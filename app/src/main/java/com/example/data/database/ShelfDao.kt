@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import com.example.data.database.entities.NovelShelfCrossRef
 import com.example.data.database.entities.ShelfEntity
 import kotlinx.coroutines.flow.Flow
@@ -32,10 +33,10 @@ interface ShelfDao {
     @Query("SELECT MAX(sortOrder) FROM shelves")
     suspend fun getMaxSortOrder(): Int?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertShelf(shelf: ShelfEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertShelves(shelves: List<ShelfEntity>)
 
     @Query("UPDATE shelves SET name = :name WHERE id = :shelfId")

@@ -14,18 +14,21 @@ import com.example.data.model.ReaderSettings
 import com.example.data.preferences.SettingsDataStore
 import com.example.data.repository.NovelRepository
 import com.example.importexport.ChapterSplitter
+import com.example.importexport.TextFileDecoder
+import com.example.tts.TtsManager
+import com.example.tts.TtsState
 import com.example.tts.VoiceCastStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -38,13 +41,18 @@ sealed class DetailEvent {
 class NovelDetailViewModel(
     val novelId: String,
     private val repository: NovelRepository,
-    private val settingsDataStore: SettingsDataStore? = null
+    private val settingsDataStore: SettingsDataStore? = null,
+    private val ttsManager: TtsManager? = null
 ) : ViewModel() {
+
+    private val _novelLoaded = MutableStateFlow(false)
+    val novelLoaded: StateFlow<Boolean> = _novelLoaded.asStateFlow()
 
     private val _chaptersLoaded = MutableStateFlow(false)
     val chaptersLoaded: StateFlow<Boolean> = _chaptersLoaded.asStateFlow()
 
     val novel: StateFlow<NovelEntity?> = repository.getNovelById(novelId)
+        .onEach { _novelLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val chapters: StateFlow<List<ChapterSummary>> = repository.getChapterSummaries(novelId)
@@ -68,8 +76,8 @@ class NovelDetailViewModel(
         ?.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
         ?: MutableStateFlow(false).asStateFlow()
 
-    private val _events = MutableSharedFlow<DetailEvent>()
-    val events: SharedFlow<DetailEvent> = _events.asSharedFlow()
+    private val _events = Channel<DetailEvent>(Channel.BUFFERED)
+    val events: Flow<DetailEvent> = _events.receiveAsFlow()
 
     private val _selectedChapterIds = MutableStateFlow<Set<String>>(emptySet())
     val selectedChapterIds: StateFlow<Set<String>> = _selectedChapterIds.asStateFlow()
@@ -79,6 +87,11 @@ class NovelDetailViewModel(
 
     private val _pendingImportText = MutableStateFlow<String?>(null)
     val pendingImportText: StateFlow<String?> = _pendingImportText.asStateFlow()
+
+    private val _pendingImportWordCount = MutableStateFlow(0)
+    val pendingImportWordCount: StateFlow<Int> = _pendingImportWordCount.asStateFlow()
+
+    private var importWordCountJob: Job? = null
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -129,7 +142,7 @@ class NovelDetailViewModel(
             val created = repository.createShelf(name)
             if (created != null) {
                 repository.toggleNovelShelf(novelId, created.id)
-                _events.emit(DetailEvent.ShowToast("Added to \"${created.name}\"."))
+                _events.send(DetailEvent.ShowToast("Added to \"${created.name}\"."))
             }
         }
     }
@@ -198,14 +211,14 @@ class NovelDetailViewModel(
     fun updateAnnotation(annotation: NovelAnnotationEntity) {
         viewModelScope.launch {
             repository.updateAnnotation(annotation)
-            _events.emit(DetailEvent.ShowToast("Note saved"))
+            _events.send(DetailEvent.ShowToast("Note saved"))
         }
     }
 
     fun deleteAnnotation(annotationId: String) {
         viewModelScope.launch {
             repository.deleteAnnotation(annotationId)
-            _events.emit(DetailEvent.ShowToast("Annotation removed"))
+            _events.send(DetailEvent.ShowToast("Annotation removed"))
         }
     }
 
@@ -260,7 +273,7 @@ class NovelDetailViewModel(
                     coverUri = coverUri
                 )
             )
-            _events.emit(
+            _events.send(
                 DetailEvent.ShowToast(
                     if (coverProblem) "Saved, but that image couldn't be read." else "Novel updated."
                 )
@@ -271,7 +284,7 @@ class NovelDetailViewModel(
     fun deleteChapter(chapterId: String) {
         viewModelScope.launch {
             repository.deleteChapter(novelId, chapterId)
-            _events.emit(DetailEvent.ShowToast("Chapter deleted."))
+            _events.send(DetailEvent.ShowToast("Chapter deleted."))
         }
     }
 
@@ -283,7 +296,7 @@ class NovelDetailViewModel(
             repository.deleteChapters(novelId, selected)
             _selectedChapterIds.value = emptySet()
             _isSelectionMode.value = false
-            _events.emit(DetailEvent.ShowToast("Deleted $count chapters"))
+            _events.send(DetailEvent.ShowToast("Deleted $count chapters"))
         }
     }
 
@@ -291,7 +304,7 @@ class NovelDetailViewModel(
         viewModelScope.launch {
             val chapters = com.example.data.sample.SampleDataGenerator.generateSampleChapters()
             repository.importChapters(novelId, chapters)
-            _events.emit(DetailEvent.ShowToast("Added 2 sample chapters!"))
+            _events.send(DetailEvent.ShowToast("Added 2 sample chapters!"))
         }
     }
 
@@ -299,6 +312,12 @@ class NovelDetailViewModel(
         val appContext = context?.applicationContext
         val currentCoverUri = novel.value?.coverUri
         viewModelScope.launch {
+            val ttsInfo = ttsManager?.playbackInfo?.value
+            if (ttsInfo != null && ttsInfo.novelId == novelId &&
+                (ttsInfo.state == TtsState.PLAYING || ttsInfo.state == TtsState.PAUSED)
+            ) {
+                ttsManager.stop()
+            }
             val effectiveCoverUri = currentCoverUri ?: repository.getNovelByIdSync(novelId)?.coverUri
             repository.deleteNovel(novelId)
             if (appContext != null) {
@@ -307,13 +326,25 @@ class NovelDetailViewModel(
                     VoiceCastStore.deleteAllForNovel(appContext, novelId)
                 }
             }
-            _events.emit(DetailEvent.ShowToast("Novel deleted."))
-            _events.emit(DetailEvent.NovelDeleted)
+            _events.send(DetailEvent.ShowToast("Novel deleted."))
+            _events.send(DetailEvent.NovelDeleted)
+        }
+    }
+
+    private fun setPendingImportText(text: String) {
+        _pendingImportText.value = text
+        _pendingImportWordCount.value = 0
+        importWordCountJob?.cancel()
+        importWordCountJob = viewModelScope.launch {
+            val count = withContext(Dispatchers.Default) {
+                ChapterSplitter.countWords(text)
+            }
+            _pendingImportWordCount.value = count
         }
     }
 
     fun startTextImport(text: String) {
-        _pendingImportText.value = text
+        setPendingImportText(text)
     }
 
     fun startFileImport(context: Context, uri: Uri) {
@@ -322,31 +353,40 @@ class NovelDetailViewModel(
                 val fileName = withContext(Dispatchers.IO) { getFileName(context, uri) }
 
                 if (com.example.importexport.EpubParser.isEpubFile(fileName)) {
-                    val epub = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val epub = withContext(Dispatchers.IO) {
                         com.example.importexport.EpubParser.parseEpub(context, uri)
                     }
                     if (epub.chapters.isEmpty()) {
-                        _events.emit(DetailEvent.ShowToast("No readable chapters found in EPUB."))
+                        _events.send(DetailEvent.ShowToast("No readable chapters found in EPUB."))
                         return@launch
                     }
                     val count = repository.importChapters(novelId, epub.chapters)
-                    _events.emit(DetailEvent.ShowToast("Imported $count chapter(s) from EPUB."))
+                    _events.send(DetailEvent.ShowToast("Imported $count chapter(s) from EPUB."))
                 } else {
-                    // Read off the main thread; strip a UTF-8 BOM so the first heading is still detected
-                    val content = withContext(Dispatchers.IO) {
+                    // Read off the main thread with a 25 MB cap to avoid OOM; strip UTF-8 BOM
+                    val boundedBytes = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            com.example.importexport.TextFileDecoder.decode(input.readBytes())
-                        } ?: ""
-                    }.removePrefix("\uFEFF")
-
-                    if (content.isBlank()) {
-                        _events.emit(DetailEvent.ShowToast("The selected file is empty."))
+                            TextFileDecoder.readBoundedBytes(input, TextFileDecoder.MAX_TEXT_FILE_BYTES)
+                        } ?: ByteArray(0)
+                    }
+                    if (boundedBytes == null) {
+                        _events.send(DetailEvent.ShowToast("File is too large to import as text (max 25 MB)."))
                         return@launch
                     }
-                    _pendingImportText.value = content
+                    val content = withContext(Dispatchers.Default) {
+                        TextFileDecoder.decode(boundedBytes).removePrefix("\uFEFF")
+                    }
+
+                    if (content.isBlank()) {
+                        _events.send(DetailEvent.ShowToast("The selected file is empty."))
+                        return@launch
+                    }
+                    setPendingImportText(content)
                 }
+            } catch (_: OutOfMemoryError) {
+                _events.send(DetailEvent.ShowToast("File is too large for available memory."))
             } catch (e: Exception) {
-                _events.emit(DetailEvent.ShowToast("Failed to read file: ${e.localizedMessage}"))
+                _events.send(DetailEvent.ShowToast("Failed to read file: ${e.localizedMessage}"))
             }
         }
     }
@@ -387,17 +427,16 @@ class NovelDetailViewModel(
                     )
                 }
                 if (chunks.isEmpty()) {
-                    _events.emit(DetailEvent.ShowToast("No chapters detected."))
-                    _pendingImportText.value = null
+                    _events.send(DetailEvent.ShowToast("No chapters detected. Try a different marker or split mode."))
                     return@launch
                 }
                 val count = repository.importChapters(novelId, chunks)
-                _events.emit(DetailEvent.ShowToast("Imported $count chapter(s)."))
-                _pendingImportText.value = null
+                _events.send(DetailEvent.ShowToast("Imported $count chapter(s)."))
+                cancelImport()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.emit(DetailEvent.ShowToast("Import failed: ${e.localizedMessage}"))
+                _events.send(DetailEvent.ShowToast("Import failed: ${e.localizedMessage}"))
             } finally {
                 importRunning = false
             }
@@ -405,7 +444,9 @@ class NovelDetailViewModel(
     }
 
     fun cancelImport() {
+        importWordCountJob?.cancel()
         _pendingImportText.value = null
+        _pendingImportWordCount.value = 0
     }
 
     fun exportToEpubUri(context: Context, destinationUri: Uri, selectedOnly: Boolean = false) {
@@ -418,7 +459,7 @@ class NovelDetailViewModel(
                     repository.getRenderedChapters(novelId, ids)
                 }
                 if (chaptersList.isEmpty()) {
-                    _events.emit(DetailEvent.ShowToast("No chapters to export."))
+                    _events.send(DetailEvent.ShowToast("No chapters to export."))
                     return@launch
                 }
                 withContext(Dispatchers.IO) {
@@ -428,12 +469,12 @@ class NovelDetailViewModel(
                 }
 
                 val countMsg = if (selectedOnly) "${chaptersList.size} chapter(s)" else "${chaptersList.size} chapter(s) of \"${n.title}\""
-                _events.emit(DetailEvent.ShowToast("Exported $countMsg to EPUB!"))
+                _events.send(DetailEvent.ShowToast("Exported $countMsg to EPUB!"))
                 if (selectedOnly) {
                     toggleSelectionMode()
                 }
             } catch (e: Exception) {
-                _events.emit(DetailEvent.ShowToast("Export failed: ${e.localizedMessage}"))
+                _events.send(DetailEvent.ShowToast("Export failed: ${e.localizedMessage}"))
             }
         }
     }

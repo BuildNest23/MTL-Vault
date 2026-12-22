@@ -14,12 +14,19 @@ import java.util.zip.ZipOutputStream
 
 object EpubExporter {
 
+    private val URDU_CHARS = setOf(
+        0x067E, 0x0686, 0x0698, 0x06AF, 0x0679,
+        0x0688, 0x0691, 0x06BA, 0x06BE, 0x06C1, 0x06D2
+    )
+
     fun exportToEpub(
         novel: NovelEntity,
         chapters: List<ChapterEntity>,
         outputStream: OutputStream
     ) {
+        require(chapters.isNotEmpty()) { "Cannot export an EPUB with no chapters." }
         val sortedChapters = chapters.sortedBy { it.orderIndex }
+        val safeNovelTitle = novel.title.trim().ifBlank { "Untitled Novel" }
         val bookUuid = "urn:uuid:" + UUID.randomUUID().toString()
 
         val utcFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -29,7 +36,7 @@ object EpubExporter {
 
         // Detect overall novel language and direction
         val sampleText = buildString {
-            append(novel.title).append(" ")
+            append(safeNovelTitle).append(" ")
             append(novel.description).append(" ")
             sortedChapters.take(3).forEach {
                 append(it.title).append(" ")
@@ -150,7 +157,7 @@ nav#toc a {
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="$novelLanguage" lang="$novelLanguage"${if (isOverallRtl) " dir=\"rtl\"" else ""}>
   <head>
     <meta charset="utf-8"/>
-    <title>${escapeXml(novel.title)} - Table of Contents</title>
+    <title>${escapeXml(safeNovelTitle)} - Table of Contents</title>
     <link rel="stylesheet" type="text/css" href="stylesheet.css"/>
   </head>
   <body>
@@ -175,7 +182,7 @@ $navListItems      </ol>
     <meta name="dtb:totalPageCount" content="0"/>
     <meta name="dtb:maxPageNumber" content="0"/>
   </head>
-  <docTitle><text>${escapeXml(novel.title)}</text></docTitle>
+  <docTitle><text>${escapeXml(safeNovelTitle)}</text></docTitle>
   <docAuthor><text>${escapeXml(novel.author.ifBlank { "Unknown" })}</text></docAuthor>
   <navMap>
 $navPoints  </navMap>
@@ -187,7 +194,7 @@ $navPoints  </navMap>
             zip.putNextEntry(ZipEntry("OEBPS/content.opf"))
             val author = escapeXml(novel.author.ifBlank { "Unknown" })
             val description = escapeXml(novel.description)
-            val title = escapeXml(novel.title)
+            val title = escapeXml(safeNovelTitle)
 
             val opfXml = """<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="pub-id" version="3.0">
@@ -266,7 +273,7 @@ $paragraphs
 
         for (ch in text) {
             val code = ch.code
-            if (code in listOf(0x067E, 0x0686, 0x0698, 0x06AF, 0x0679, 0x0688, 0x0691, 0x06BA, 0x06BE, 0x06C1, 0x06D2)) {
+            if (code in URDU_CHARS) {
                 urduSpecificCount++
             } else if (code in 0x0600..0x06FF || code in 0x0750..0x077F) {
                 arabicCount++

@@ -49,6 +49,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,11 +79,12 @@ fun SettingsScreen(
     val logSize by viewModel.logSizeText.collectAsStateWithLifecycle()
     val appAppearance by viewModel.appAppearance.collectAsStateWithLifecycle()
     val apiTestStatus by viewModel.apiTestStatus.collectAsStateWithLifecycle()
+    val isBackupBusy by viewModel.isBackupBusy.collectAsStateWithLifecycle()
     var showResetDialog by remember { mutableStateOf(false) }
     var showClearLogDialog by remember { mutableStateOf(false) }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             viewModel.importBackup(context, uri)
@@ -177,21 +179,31 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(16.dp))
 
+                        var fontSizeDraft by remember(settings.fontSize) {
+                            mutableFloatStateOf(settings.fontSize.toFloat())
+                        }
+                        val displayFontSize = kotlin.math.round(fontSizeDraft).toInt()
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("Default Font Size", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = "${settings.fontSize} sp",
+                                text = "$displayFontSize sp",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                         Slider(
-                            value = settings.fontSize.toFloat(),
-                            onValueChange = { viewModel.updateFontSize(it.toInt()) },
+                            value = fontSizeDraft,
+                            onValueChange = { fontSizeDraft = it },
+                            onValueChangeFinished = {
+                                val committed = kotlin.math.round(fontSizeDraft).toInt()
+                                if (committed != settings.fontSize) {
+                                    viewModel.updateFontSize(committed)
+                                }
+                            },
                             valueRange = 12f..32f,
                             steps = 9
                         )
@@ -712,42 +724,58 @@ fun SettingsScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
+                        var rateDraft by remember(settings.ttsRate) {
+                            mutableFloatStateOf(settings.ttsRate)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("Speech Rate", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = String.format("%.1fx", settings.ttsRate),
+                                text = String.format("%.1fx", rateDraft),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                         Slider(
-                            value = settings.ttsRate,
-                            onValueChange = { viewModel.updateTtsRate(it) },
+                            value = rateDraft,
+                            onValueChange = { rateDraft = it },
+                            onValueChangeFinished = {
+                                if (rateDraft != settings.ttsRate) {
+                                    viewModel.updateTtsRate(rateDraft)
+                                }
+                            },
                             valueRange = 0.5f..2.5f,
                             steps = 7
                         )
 
                         Spacer(modifier = Modifier.height(6.dp))
 
+                        var pitchDraft by remember(settings.ttsPitch) {
+                            mutableFloatStateOf(settings.ttsPitch)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text("Speech Pitch", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                text = String.format("%.1fx", settings.ttsPitch),
+                                text = String.format("%.1fx", pitchDraft),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                         Slider(
-                            value = settings.ttsPitch,
-                            onValueChange = { viewModel.updateTtsPitch(it) },
+                            value = pitchDraft,
+                            onValueChange = { pitchDraft = it },
+                            onValueChangeFinished = {
+                                if (pitchDraft != settings.ttsPitch) {
+                                    viewModel.updateTtsPitch(pitchDraft)
+                                }
+                            },
                             valueRange = 0.5f..2.0f,
                             steps = 5
                         )
@@ -818,6 +846,7 @@ fun SettingsScreen(
                         ) {
                             Button(
                                 onClick = { viewModel.exportBackup(context) },
+                                enabled = !isBackupBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)
@@ -828,7 +857,12 @@ fun SettingsScreen(
                             }
 
                             OutlinedButton(
-                                onClick = { importBackupLauncher.launch("application/json") },
+                                onClick = {
+                                    importBackupLauncher.launch(
+                                        arrayOf("application/json", "text/plain", "application/octet-stream")
+                                    )
+                                },
+                                enabled = !isBackupBusy,
                                 modifier = Modifier
                                     .weight(1f)
                                     .heightIn(min = 48.dp)

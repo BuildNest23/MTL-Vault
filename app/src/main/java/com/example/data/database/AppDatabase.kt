@@ -32,7 +32,7 @@ import com.example.logging.AppLogger
         AudioBookmarkEntity::class,
         AudioListeningEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -237,6 +237,25 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Version 5 -> 6: adds query performance indices on novels(updatedAt), chapters(updatedAt),
+         * and novel_annotations(novelId, createdAt).
+         */
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                AppLogger.i("Room", "Executing MIGRATION_5_6: add performance indices")
+                try {
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_novels_updatedAt` ON `novels` (`updatedAt`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_chapters_updatedAt` ON `chapters` (`updatedAt`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_novel_annotations_novelId_createdAt` ON `novel_annotations` (`novelId`, `createdAt`)")
+                    AppLogger.i("Room", "MIGRATION_5_6 completed successfully")
+                } catch (e: Exception) {
+                    AppLogger.e("Room", "MIGRATION_5_6 failed", e)
+                    throw e
+                }
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 // Re-check inside the lock so two racing callers can never build two databases
@@ -247,7 +266,7 @@ abstract class AppDatabase : RoomDatabase() {
                         AppDatabase::class.java,
                         "mtl_vault.db"
                     )
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                         .addCallback(object : RoomDatabase.Callback() {
                             override fun onCreate(db: SupportSQLiteDatabase) {
                                 AppLogger.i("Room", "Database onCreate, version=${db.version}")

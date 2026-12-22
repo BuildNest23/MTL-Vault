@@ -31,7 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,22 +72,23 @@ fun EditNovelDialog(
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var titleText by remember { mutableStateOf(title) }
-    var authorText by remember { mutableStateOf(author) }
-    var translatorText by remember { mutableStateOf(translator) }
-    var descriptionText by remember { mutableStateOf(description) }
-    var pickedCover by remember { mutableStateOf<Uri?>(null) }
-    var coverRemoved by remember { mutableStateOf(false) }
+    var titleText by rememberSaveable(title) { mutableStateOf(title) }
+    var authorText by rememberSaveable(author) { mutableStateOf(author) }
+    var translatorText by rememberSaveable(translator) { mutableStateOf(translator) }
+    var descriptionText by rememberSaveable(description) { mutableStateOf(description) }
+    var pickedCoverString by rememberSaveable { mutableStateOf<String?>(null) }
+    var coverRemoved by rememberSaveable { mutableStateOf(false) }
+    val pickedCover: Uri? = pickedCoverString?.let { Uri.parse(it) }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
-            pickedCover = uri
+            pickedCoverString = uri.toString()
             coverRemoved = false
         }
     }
 
     // What the preview shows: the newly chosen picture, else the current cover unless it was removed
-    val previewSource: String? = pickedCover?.toString() ?: if (coverRemoved) null else coverUri?.takeIf { it.isNotBlank() }
+    val previewSource: String? = pickedCoverString ?: if (coverRemoved) null else coverUri?.takeIf { it.isNotBlank() }
     val hasCover = previewSource != null
 
     AlertDialog(
@@ -123,7 +124,7 @@ fun EditNovelDialog(
                         if (hasCover) {
                             TextButton(
                                 onClick = {
-                                    pickedCover = null
+                                    pickedCoverString = null
                                     coverRemoved = true
                                 },
                                 modifier = Modifier.testTag("edit_novel_remove_cover")
@@ -212,7 +213,8 @@ private fun CoverPreview(source: String?, modifier: Modifier = Modifier) {
                         BitmapFactory.decodeStream(it, null, bounds)
                     }
                     var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= 480) sample *= 2
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / (sample * 2) >= 480) sample *= 2
                     val options = BitmapFactory.Options().apply { inSampleSize = sample }
                     context.contentResolver.openInputStream(uri)?.use {
                         BitmapFactory.decodeStream(it, null, options)

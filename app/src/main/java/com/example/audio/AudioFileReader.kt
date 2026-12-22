@@ -113,10 +113,17 @@ class AudioFileReader(context: Context) {
 
     /** Opens a file for reading at any position, or returns null if it cannot be opened. */
     fun openSource(uri: Uri): FileSource? {
+        var descriptor: ParcelFileDescriptor? = null
         return try {
-            val descriptor = resolver.openFileDescriptor(uri, "r") ?: return null
-            FileSource(descriptor)
+            val pfd = resolver.openFileDescriptor(uri, "r") ?: return null
+            descriptor = pfd
+            FileSource(pfd)
         } catch (e: Exception) {
+            try {
+                descriptor?.close()
+            } catch (_: Exception) {
+                // nothing to do
+            }
             null
         }
     }
@@ -168,22 +175,35 @@ class AudioFileReader(context: Context) {
     fun readText(uri: Uri, maxBytes: Int = 512 * 1024): String? {
         return try {
             resolver.openInputStream(uri)?.use { input ->
-                val buffer = ByteArray(maxBytes)
-                var total = 0
-                while (total < maxBytes) {
-                    val n = input.read(buffer, total, maxBytes - total)
+                val out = ByteArrayOutputStream()
+                val chunk = ByteArray(minOf(8 * 1024, maxBytes.coerceAtLeast(1)))
+                var remaining = maxBytes
+                while (remaining > 0) {
+                    val n = input.read(chunk, 0, minOf(chunk.size, remaining))
                     if (n <= 0) break
-                    total += n
+                    out.write(chunk, 0, n)
+                    remaining -= n
                 }
-                decodeText(buffer, total)
+                val bytes = out.toByteArray()
+                decodeText(bytes, bytes.size)
             }
         } catch (e: Exception) {
             null
         }
     }
 
-    /** UTF-8 when the bytes are valid UTF-8, otherwise Western-European text. Drops a leading byte order mark. */
+    /** UTF-16 when a UTF-16 BOM is present, UTF-8 when valid UTF-8, otherwise ISO-8859-1. Drops a leading BOM. */
     private fun decodeText(bytes: ByteArray, length: Int): String {
+        if (length >= 2) {
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            if (b0 == 0xFE && b1 == 0xFF) {
+                return String(bytes, 2, length - 2, Charsets.UTF_16BE)
+            }
+            if (b0 == 0xFF && b1 == 0xFE) {
+                return String(bytes, 2, length - 2, Charsets.UTF_16LE)
+            }
+        }
         val text = try {
             Charsets.UTF_8.newDecoder()
                 .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
@@ -226,20 +246,21 @@ class AudioFileReader(context: Context) {
      * replaces the old cover.
      */
     fun saveCover(bytes: ByteArray, bookId: String): String? {
+        var bitmap: Bitmap? = null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
             var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_COVER_SIDE) sample *= 2
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_COVER_SIDE) sample *= 2
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+            bitmap = decoded
 
             val folder = File(appContext.filesDir, COVER_FOLDER).apply { mkdirs() }
             val file = File(folder, "$bookId.jpg")
-            FileOutputStream(file).use { out -> bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out) }
-            bitmap.recycle()
+            FileOutputStream(file).use { out -> decoded.compress(Bitmap.CompressFormat.JPEG, 88, out) }
             val coverUri = Uri.fromFile(file).toString()
             com.example.ui.components.evictAudioCoverCache(coverUri)
             coverUri
@@ -247,6 +268,8 @@ class AudioFileReader(context: Context) {
             null
         } catch (e: OutOfMemoryError) {
             null
+        } finally {
+            bitmap?.recycle()
         }
     }
 

@@ -3,6 +3,8 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import java.io.File
 import java.util.UUID
@@ -16,15 +18,30 @@ object CoverStorage {
     private const val MAX_DIMENSION_PX = 1000
     private const val JPEG_QUALITY = 90
     private const val COVERS_DIR_NAME = "covers"
+    private val SAFE_ID_REGEX = Regex("[^A-Za-z0-9_-]")
 
     /**
-     * Copies and downscales a picked cover image into the app's private covers directory.
+     * Copies and downscales a picked cover image into the app's private covers directory,
+     * applying EXIF orientation so portrait photos are stored upright.
      * Returns the new `file://` URI string, or null if the source cannot be decoded or written.
      */
     fun copyCoverIntoApp(context: Context, novelId: String, source: Uri): String? {
         var decoded: Bitmap? = null
         var scaled: Bitmap? = null
+        var oriented: Bitmap? = null
+        var targetFile: File? = null
         return try {
+            val orientation = try {
+                context.contentResolver.openInputStream(source)?.use { input ->
+                    ExifInterface(input).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            } catch (_: Exception) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(source)?.use {
                 BitmapFactory.decodeStream(it, null, bounds)
@@ -41,7 +58,7 @@ object CoverStorage {
             } ?: return null
 
             val longest = maxOf(decoded.width, decoded.height)
-            val bitmapToWrite = if (longest > MAX_DIMENSION_PX) {
+            val resized = if (longest > MAX_DIMENSION_PX) {
                 val scale = MAX_DIMENSION_PX.toFloat() / longest
                 scaled = Bitmap.createScaledBitmap(
                     decoded,
@@ -54,24 +71,33 @@ object CoverStorage {
                 decoded
             }
 
-            val safeId = novelId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            oriented = applyExifOrientation(resized, orientation)
+            val bitmapToWrite = oriented
+
+            val safeId = novelId.replace(SAFE_ID_REGEX, "_")
             val uniqueSuffix = "${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(4)}"
             val file = File(context.filesDir, "$COVERS_DIR_NAME/${safeId}_$uniqueSuffix.jpg")
+            targetFile = file
             file.parentFile?.mkdirs()
-            file.outputStream().use { out ->
+            val compressed = file.outputStream().use { out ->
                 bitmapToWrite.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
             }
-            if (file.length() > 0L) {
+            if (compressed && file.length() > 0L) {
                 Uri.fromFile(file).toString()
             } else {
                 file.delete()
                 null
             }
         } catch (_: Exception) {
+            targetFile?.delete()
             null
         } catch (_: OutOfMemoryError) {
+            targetFile?.delete()
             null
         } finally {
+            if (oriented != null && oriented !== scaled && oriented !== decoded && !oriented.isRecycled) {
+                oriented.recycle()
+            }
             if (scaled != null && scaled !== decoded && !scaled.isRecycled) {
                 scaled.recycle()
             }
@@ -79,6 +105,27 @@ object CoverStorage {
                 decoded.recycle()
             }
         }
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
 
     /** Deletes a cover file saved by the app inside `filesDir/covers/`. External URIs are ignored. */

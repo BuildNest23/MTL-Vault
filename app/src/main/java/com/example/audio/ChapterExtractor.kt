@@ -56,6 +56,8 @@ object ChapterExtractor {
     private const val INTRO_GAP_MS = 5_000L
 
     private const val SCAN_BYTES = 2 * 1024 * 1024
+    private const val MAX_UNSYNC_TAG_BYTES = 16 * 1024 * 1024L
+    private const val MAX_VORBIS_BYTES = 8 * 1024 * 1024
     private const val MAX_CHAP_FRAME_BYTES = 64 * 1024
 
     // =================================================================== Main entry
@@ -95,6 +97,16 @@ object ChapterExtractor {
     fun wholeFile(title: String, durationMs: Long): List<RawChapter> =
         listOf(RawChapter(0L, durationMs.coerceAtLeast(0L), title.ifBlank { "Chapter 1" }))
 
+    /** How many parts [splitByMinutes] will create, including the short-tail merge rule. */
+    fun splitCount(durationMs: Long, minutes: Int): Int {
+        val step = minutes.coerceIn(1, 600) * 60_000L
+        if (durationMs <= step) return 1
+        var count = ((durationMs + step - 1) / step).toInt()
+        val tail = durationMs - (count - 1) * step
+        if (count > 1 && tail < step / 4) count -= 1
+        return count.coerceAtLeast(1)
+    }
+
     /**
      * Cuts a file into equal parts called "Part 1", "Part 2", and so on. A very short last
      * part is joined to the one before it.
@@ -103,9 +115,7 @@ object ChapterExtractor {
         val step = minutes.coerceIn(1, 600) * 60_000L
         if (durationMs <= step) return listOf(RawChapter(0L, durationMs.coerceAtLeast(0L), "Part 1"))
 
-        var count = ((durationMs + step - 1) / step).toInt()
-        val tail = durationMs - (count - 1) * step
-        if (count > 1 && tail < step / 4) count -= 1
+        val count = splitCount(durationMs, minutes)
 
         return (0 until count).map { i ->
             val start = i * step
@@ -150,31 +160,98 @@ object ChapterExtractor {
         val major = u8(head, 3)
         if (major != 3 && major != 4) return emptyList()   // v2.2 has no chapter frames
         val flags = u8(head, 5)
+        val tagUnsync = (flags and 0x80) != 0
         val tagSize = synchsafe(head, 6)
-        val end = minOf(10L + tagSize, source.length)
+        val rawEnd = minOf(10L + tagSize, source.length)
 
-        var pos = 10L
+        // In ID3v2.3, tag-level unsynchronisation applies to the entire tag body after the 10-byte header.
+        val bodySource: RandomAccessSource
+        var pos: Long
+        val end: Long
+        if (major == 3 && tagUnsync) {
+            val bodyLen = rawEnd - 10L
+            if (bodyLen <= 0L || bodyLen > MAX_UNSYNC_TAG_BYTES) return emptyList()
+            val rawBody = readUpTo(source, 10L, bodyLen.toInt())
+            val deunsynced = undoUnsync(rawBody)
+            bodySource = ByteArraySource(deunsynced)
+            pos = 0L
+            end = deunsynced.size.toLong()
+        } else {
+            bodySource = source
+            pos = 10L
+            end = rawEnd
+        }
+
         if (flags and 0x40 != 0) {                           // extended header: skip it
-            val ext = readUpTo(source, pos, 4)
+            val ext = readUpTo(bodySource, pos, 4)
             if (ext.size < 4) return emptyList()
             pos += if (major == 4) synchsafe(ext, 0) else u32(ext, 0) + 4
         }
 
         val marks = ArrayList<ChapterMark>()
         while (pos + 10 <= end && marks.size < MAX_CHAPTERS) {
-            val frameHead = readUpTo(source, pos, 10)
+            val frameHead = readUpTo(bodySource, pos, 10)
             if (frameHead.size < 10 || u8(frameHead, 0) == 0) break   // padding reached
             val id = ascii(frameHead, 0, 4)
             val size = if (major == 4) synchsafe(frameHead, 4) else u32(frameHead, 4)
+            val frameFlags = u8(frameHead, 9)
             if (size < 0 || pos + 10 + size > end) break
 
             if (id == "CHAP" && size in 1..MAX_CHAP_FRAME_BYTES) {
-                val data = readUpTo(source, pos + 10, size.toInt())
-                parseChapFrame(data, major)?.let { marks.add(it) }
+                val rawData = readUpTo(bodySource, pos + 10, size.toInt())
+                val payload = extractId3FramePayload(rawData, major, frameFlags, tagUnsync = major == 4 && tagUnsync)
+                if (payload != null) {
+                    parseChapFrame(payload, major)?.let { marks.add(it) }
+                }
             }
             pos += 10 + size
         }
         return marks
+    }
+
+    /** Undoes ID3v2 unsynchronisation (0xFF 0x00 -> 0xFF). */
+    private fun undoUnsync(bytes: ByteArray, start: Int = 0, len: Int = bytes.size - start): ByteArray {
+        val out = ByteArray(len)
+        var outLen = 0
+        var i = start
+        val limit = start + len
+        while (i < limit) {
+            val b = bytes[i]
+            out[outLen++] = b
+            if ((b.toInt() and 0xFF) == 0xFF && i + 1 < limit && bytes[i + 1].toInt() == 0) {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return if (outLen == out.size) out else out.copyOf(outLen)
+    }
+
+    /**
+     * Strips ID3v2 frame format-flag prefixes (grouping identity, Data Length Indicator) and
+     * undoes frame-level unsynchronisation when present. Returns null for compressed/encrypted frames.
+     */
+    private fun extractId3FramePayload(
+        raw: ByteArray,
+        major: Int,
+        frameFlags: Int,
+        tagUnsync: Boolean
+    ): ByteArray? {
+        if (major == 4) {
+            if ((frameFlags and 0x0C) != 0) return null   // compressed (0x08) or encrypted (0x04)
+            val needsUnsync = tagUnsync || (frameFlags and 0x02) != 0
+            val data = if (needsUnsync) undoUnsync(raw) else raw
+            var offset = 0
+            if ((frameFlags and 0x40) != 0) offset += 1   // grouping identity
+            if ((frameFlags and 0x01) != 0) offset += 4   // Data Length Indicator (4-byte synchsafe)
+            if (offset > data.size) return null
+            return if (offset == 0) data else data.copyOfRange(offset, data.size)
+        } else {
+            if ((frameFlags and 0xC0) != 0) return null   // compressed (0x80) or encrypted (0x40)
+            val offset = if ((frameFlags and 0x20) != 0) 1 else 0 // grouping identity
+            if (offset > raw.size) return null
+            return if (offset == 0) raw else raw.copyOfRange(offset, raw.size)
+        }
     }
 
     /** A CHAP frame: element id, four 32-bit numbers (start, end, offsets), then sub-frames such as TIT2. */
@@ -191,9 +268,16 @@ object ChapterExtractor {
         while (p + 10 <= data.size) {
             val id = ascii(data, p, 4)
             val size = if (major == 4) synchsafe(data, p + 4) else u32(data, p + 4)
+            val subFlags = u8(data, p + 9)
             if (size < 0 || p + 10 + size > data.size) break
-            if (id == "TIT2" && size >= 1) title = decodeId3Text(data, p + 10, size.toInt())
-            if (id == "TIT3" && size >= 1) subtitle = decodeId3Text(data, p + 10, size.toInt())
+            if ((id == "TIT2" || id == "TIT3") && size >= 1) {
+                val subRaw = data.copyOfRange(p + 10, p + 10 + size.toInt())
+                val subPayload = extractId3FramePayload(subRaw, major, subFlags, tagUnsync = false)
+                if (subPayload != null && subPayload.isNotEmpty()) {
+                    val decoded = decodeId3Text(subPayload, 0, subPayload.size)
+                    if (id == "TIT2") title = decoded else subtitle = decoded
+                }
+            }
             p += 10 + size.toInt()
         }
         return ChapterMark(startMs, title.ifBlank { subtitle })
@@ -219,14 +303,182 @@ object ChapterExtractor {
     private val vorbisTag = Regex("(?i)CHAPTER(\\d{1,4})(NAME)?=")
 
     /**
-     * Ogg, Opus and FLAC keep tags as length-prefixed "KEY=value" entries near the start of
-     * the file. Chapter marks use CHAPTER001=00:00:00.000 for the time and
-     * CHAPTER001NAME=Title for the name. Only the first 2 MB is searched.
+     * Ogg, Opus and FLAC keep tags as length-prefixed "KEY=value" entries inside Vorbis comment
+     * blocks. Chapter marks use CHAPTER001=00:00:00.000 for the time and CHAPTER001NAME=Title
+     * for the name.
      */
     private fun readVorbisChapters(source: RandomAccessSource): List<ChapterMark> {
-        val data = readUpTo(source, 0L, SCAN_BYTES)
-        if (data.isEmpty()) return emptyList()
-        val text = String(data, Charsets.ISO_8859_1)
+        val head = readUpTo(source, 0L, 4)
+        val structuredData = when {
+            startsWith(head, "fLaC") -> readFlacVorbisCommentBlock(source)
+            startsWith(head, "OggS") -> readOggCommentPacket(source)
+            else -> null
+        }
+
+        if (structuredData != null && structuredData.isNotEmpty()) {
+            val structured = parseVorbisCommentBlock(structuredData)
+            if (structured.isNotEmpty()) return structured
+            val scanned = scanVorbisCommentBytes(structuredData)
+            if (scanned.isNotEmpty()) return scanned
+        }
+
+        val fallback = readUpTo(source, 0L, SCAN_BYTES)
+        if (fallback.isEmpty()) return emptyList()
+        return scanVorbisCommentBytes(fallback)
+    }
+
+    /** Walks FLAC metadata blocks cleanly, skipping large PICTURE blocks to find VORBIS_COMMENT (type 4). */
+    private fun readFlacVorbisCommentBlock(source: RandomAccessSource): ByteArray? {
+        var pos = 4L
+        val total = source.length
+        while (pos + 4 <= total) {
+            val hdr = readUpTo(source, pos, 4)
+            if (hdr.size < 4) return null
+            val first = u8(hdr, 0)
+            val isLast = (first and 0x80) != 0
+            val blockType = first and 0x7F
+            val blockLen = ((u8(hdr, 1) shl 16) or (u8(hdr, 2) shl 8) or u8(hdr, 3)).toLong()
+            pos += 4
+            if (blockType == 4) { // VORBIS_COMMENT
+                if (blockLen <= 0L || blockLen > MAX_VORBIS_BYTES) return null
+                return readUpTo(source, pos, blockLen.toInt())
+            }
+            if (isLast) return null
+            pos += blockLen
+        }
+        return null
+    }
+
+    /**
+     * Strips OggS page headers for the first logical bitstream and reassembles Packet 1
+     * (Vorbis "\x03vorbis" or Opus "OpusTags") across page boundaries.
+     */
+    private fun readOggCommentPacket(source: RandomAccessSource): ByteArray? {
+        var pos = 0L
+        val total = source.length
+        val out = java.io.ByteArrayOutputStream()
+        var targetSerial: Long? = null
+        var packetIndex = 0
+        var inPacket = false
+        var foundValidPage = false
+
+        while (pos + 27 <= total && out.size() < MAX_VORBIS_BYTES) {
+            val hdr = readUpTo(source, pos, 27)
+            if (hdr.size < 27 || !startsWith(hdr, "OggS") || u8(hdr, 4) != 0) break
+            val headerType = u8(hdr, 5)
+            val serial = u32le(hdr, 14)
+            val segCount = u8(hdr, 26)
+            val segTable = readUpTo(source, pos + 27, segCount)
+            if (segTable.size < segCount) break
+
+            var payloadLen = 0
+            for (i in 0 until segCount) payloadLen += u8(segTable, i)
+            val payloadStart = pos + 27 + segCount
+            if (payloadStart + payloadLen > total) break
+
+            foundValidPage = true
+            if (targetSerial == null) targetSerial = serial
+
+            if (serial == targetSerial) {
+                val continued = (headerType and 0x01) != 0
+                if (!continued && inPacket) {
+                    packetIndex++
+                    inPacket = false
+                }
+                val payload = if (payloadLen > 0) readUpTo(source, payloadStart, payloadLen) else ByteArray(0)
+                if (payload.size < payloadLen) break
+
+                var pOffset = 0
+                for (i in 0 until segCount) {
+                    val lace = u8(segTable, i)
+                    if (!inPacket) inPacket = true
+                    if (packetIndex >= 1 && lace > 0) {
+                        val remainingCap = MAX_VORBIS_BYTES - out.size()
+                        if (remainingCap > 0) {
+                            out.write(payload, pOffset, minOf(lace, remainingCap))
+                        }
+                    }
+                    pOffset += lace
+                    if (lace < 255) {
+                        packetIndex++
+                        inPacket = false
+                        if (packetIndex >= 2) {
+                            return out.toByteArray()
+                        }
+                    }
+                }
+            }
+            pos = payloadStart + payloadLen
+        }
+        return if (foundValidPage && out.size() > 0) out.toByteArray() else null
+    }
+
+    /** Parses a structured Vorbis/Opus/FLAC comment block without decoding huge non-chapter tags. */
+    private fun parseVorbisCommentBlock(data: ByteArray): List<ChapterMark> {
+        var pos = when {
+            data.size >= 8 && startsWith(data, "OpusTags") -> 8
+            data.size >= 7 && u8(data, 0) == 3 && ascii(data, 1, 6) == "vorbis" -> 7
+            else -> 0
+        }
+        if (pos + 4 > data.size) return emptyList()
+        val vendorLen = u32le(data, pos)
+        if (vendorLen < 0L || pos + 4L + vendorLen + 4L > data.size) return emptyList()
+        pos += 4 + vendorLen.toInt()
+
+        val commentCount = u32le(data, pos)
+        pos += 4
+        if (commentCount <= 0L || commentCount > 100_000L) return emptyList()
+
+        val times = HashMap<Int, Long>()
+        val names = HashMap<Int, String>()
+
+        for (i in 0 until commentCount.toInt()) {
+            if (pos + 4 > data.size) break
+            val len = u32le(data, pos)
+            pos += 4
+            if (len < 0L || pos + len > data.size) break
+            val intLen = len.toInt()
+
+            // Quick case-insensitive ASCII check for "CHAPTER" prefix to skip huge METADATA_BLOCK_PICTURE tags.
+            if (intLen in 9..4096 && startsWithIgnoreCaseAscii(data, pos, "CHAPTER")) {
+                val entry = String(data, pos, intLen, Charsets.UTF_8)
+                val match = vorbisTag.matchAt(entry, 0)
+                if (match != null) {
+                    val number = match.groupValues[1].toIntOrNull()
+                    val isName = match.groupValues[2].isNotEmpty()
+                    val value = entry.substring(match.range.last + 1)
+                        .filter { !it.isISOControl() }
+                        .trim()
+                    if (number != null && value.isNotEmpty()) {
+                        if (isName) {
+                            names[number] = value
+                        } else {
+                            parseTimestamp(value)?.let { times[number] = it }
+                        }
+                    }
+                }
+            }
+            pos += intLen
+        }
+
+        return times.entries
+            .sortedBy { it.key }
+            .take(MAX_CHAPTERS)
+            .map { ChapterMark(it.value, names[it.key].orEmpty()) }
+    }
+
+    private fun startsWithIgnoreCaseAscii(buf: ByteArray, offset: Int, prefix: String): Boolean {
+        if (offset + prefix.length > buf.size) return false
+        for (i in prefix.indices) {
+            val c = (buf[offset + i].toInt() and 0xFF).toChar().uppercaseChar()
+            if (c != prefix[i]) return false
+        }
+        return true
+    }
+
+    private fun scanVorbisCommentBytes(data: ByteArray): List<ChapterMark> {
+        val scanLen = minOf(data.size, SCAN_BYTES)
+        val text = String(data, 0, scanLen, Charsets.ISO_8859_1)
 
         val times = HashMap<Int, Long>()
         val names = HashMap<Int, String>()
@@ -242,13 +494,13 @@ object ChapterExtractor {
             if (entryStart >= 4) {
                 val len = u32le(data, entryStart - 4)
                 val candidate = entryStart + len
-                if (len >= valueStart - entryStart && len <= 4096 && candidate <= data.size) {
+                if (len >= valueStart - entryStart && len <= 4096 && candidate <= scanLen) {
                     valueEnd = candidate.toInt()
                 }
             }
             if (valueEnd < 0) {
                 valueEnd = valueStart
-                while (valueEnd < data.size && valueEnd - valueStart < 512 && u8(data, valueEnd) >= 0x20) valueEnd++
+                while (valueEnd < scanLen && valueEnd - valueStart < 512 && u8(data, valueEnd) >= 0x20) valueEnd++
             }
             if (valueEnd <= valueStart) continue
 
@@ -273,6 +525,7 @@ object ChapterExtractor {
         val parts = text.trim().split(':')
         if (parts.size !in 2..3) return null
         val seconds = parts.last().replace(',', '.').toDoubleOrNull() ?: return null
+        if (!seconds.isFinite()) return null
         val minutes = parts[parts.size - 2].toLongOrNull() ?: return null
         val hours = if (parts.size == 3) (parts[0].toLongOrNull() ?: return null) else 0L
         if (seconds < 0.0 || minutes < 0L || hours < 0L) return null

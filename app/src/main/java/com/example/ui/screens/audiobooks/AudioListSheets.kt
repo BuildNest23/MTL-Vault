@@ -124,6 +124,9 @@ fun AudioChaptersSheet(
             }
             Spacer(modifier = Modifier.height(8.dp))
 
+            val chaptersPerFile = remember(chapters) {
+                chapters.groupingBy { it.fileIndex }.eachCount()
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier.heightIn(max = 480.dp)
@@ -133,7 +136,7 @@ fun AudioChaptersSheet(
                         span = span,
                         isCurrent = position == currentIndex,
                         isPlaying = isPlaying,
-                        canRemove = chapters.size > 1,
+                        canRemove = (chaptersPerFile[span.fileIndex] ?: 0) > 1,
                         onClick = {
                             onPlayChapter(position)
                             onDismiss()
@@ -343,6 +346,7 @@ fun AudioBookmarksSheet(
             label = "Note (optional)",
             initial = "",
             confirmText = "Save",
+            allowBlank = true,
             onConfirm = { text ->
                 onAddHere(text)
                 adding = false
@@ -357,6 +361,7 @@ fun AudioBookmarksSheet(
             label = "Note",
             initial = mark.note,
             confirmText = "Save",
+            allowBlank = true,
             onConfirm = { text ->
                 onEditNote(mark.id, text)
                 editing = null
@@ -442,10 +447,13 @@ private fun TextInputDialog(
     label: String,
     initial: String,
     confirmText: String,
+    allowBlank: Boolean = false,
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var text by remember { mutableStateOf(initial) }
+    val trimmed = text.trim()
+    val canConfirm = allowBlank || trimmed.isNotEmpty()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -456,11 +464,15 @@ private fun TextInputDialog(
                 onValueChange = { text = it },
                 label = { Text(label) },
                 singleLine = true,
+                isError = !allowBlank && trimmed.isEmpty(),
                 modifier = Modifier.fillMaxWidth()
             )
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(text) }) { Text(confirmText) }
+            TextButton(
+                onClick = { onConfirm(trimmed) },
+                enabled = canConfirm
+            ) { Text(confirmText) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }

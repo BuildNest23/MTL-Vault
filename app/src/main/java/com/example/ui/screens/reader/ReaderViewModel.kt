@@ -15,15 +15,15 @@ import com.example.tts.edge.EdgeProgress
 import com.example.tts.TtsPlaybackInfo
 import com.example.tts.TtsHighlightState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,11 +79,11 @@ class ReaderViewModel(
     val ttsHighlightState: StateFlow<TtsHighlightState> = ttsManager.highlightState
     val edgeProgress: StateFlow<EdgeProgress> = ttsManager.edgeProgress
 
-    private val _events = MutableSharedFlow<ReaderEvent>()
-    val events: SharedFlow<ReaderEvent> = _events.asSharedFlow()
+    private val _events = Channel<ReaderEvent>(Channel.BUFFERED)
+    val events: Flow<ReaderEvent> = _events.receiveAsFlow()
 
-    private val _scrollToParagraphEvent = MutableSharedFlow<Int>(extraBufferCapacity = 1)
-    val scrollToParagraphEvent: SharedFlow<Int> = _scrollToParagraphEvent.asSharedFlow()
+    private val _scrollToParagraphEvent = Channel<Int>(Channel.BUFFERED)
+    val scrollToParagraphEvent: Flow<Int> = _scrollToParagraphEvent.receiveAsFlow()
 
     private val _initialParagraphIndex = MutableStateFlow<Int?>(null)
     val initialParagraphIndex: StateFlow<Int?> = _initialParagraphIndex.asStateFlow()
@@ -151,7 +151,7 @@ class ReaderViewModel(
 
     fun loadChapter(chapterId: String, targetParagraphOverride: Int? = null) {
         if (chapterId == _currentChapter.value?.id && targetParagraphOverride != null) {
-            _scrollToParagraphEvent.tryEmit(targetParagraphOverride.coerceAtLeast(0))
+            _scrollToParagraphEvent.trySend(targetParagraphOverride.coerceAtLeast(0))
             return
         }
         saveCurrentPositionNow()
@@ -226,7 +226,7 @@ class ReaderViewModel(
                 paragraphIndex = paragraphIndex,
                 quotePreview = paragraphPreview
             )
-            _events.emit(
+            _events.send(
                 ReaderEvent.ShowToast(
                     if (added) "Bookmarked paragraph ${paragraphIndex + 1}" else "Bookmark removed"
                 )
@@ -254,7 +254,7 @@ class ReaderViewModel(
                 colorKey = colorKey,
                 note = note
             )
-            _events.emit(
+            _events.send(
                 ReaderEvent.ShowToast(if (note.isNotBlank()) "Note saved" else "Passage highlighted")
             )
         }
@@ -263,14 +263,14 @@ class ReaderViewModel(
     fun updateAnnotation(annotation: NovelAnnotationEntity) {
         viewModelScope.launch {
             repository.updateAnnotation(annotation)
-            _events.emit(ReaderEvent.ShowToast("Annotation updated"))
+            _events.send(ReaderEvent.ShowToast("Annotation updated"))
         }
     }
 
     fun deleteAnnotation(annotationId: String) {
         viewModelScope.launch {
             repository.deleteAnnotation(annotationId)
-            _events.emit(ReaderEvent.ShowToast("Removed"))
+            _events.send(ReaderEvent.ShowToast("Removed"))
         }
     }
 
@@ -314,9 +314,9 @@ class ReaderViewModel(
      * and re-renders the open chapter so the change shows up straight away.
      */
     fun addReplacementRule(find: String, replace: String, caseSensitive: Boolean, partialMatch: Boolean) {
-        val trimmedFind = find.trim()
+        val trimmedFind = find.replace('\r', ' ').replace('\n', ' ').trim()
         if (trimmedFind.isEmpty()) return
-        val trimmedReplace = replace.trim()
+        val trimmedReplace = replace.replace('\r', ' ').replace('\n', ' ').trim()
         viewModelScope.launch {
             val n = repository.getNovelByIdSync(novelId) ?: return@launch
             val flags = buildString {
@@ -328,7 +328,7 @@ class ReaderViewModel(
             repository.updateReplacements(novelId, updated, n.replacementsEnabled)
             refreshRenderedContent()
             val note = if (n.replacementsEnabled) "" else " (replacements are switched off for this novel)"
-            _events.emit(ReaderEvent.ShowToast("Rule added: $trimmedFind ➔ $trimmedReplace$note"))
+            _events.send(ReaderEvent.ShowToast("Rule added: $trimmedFind ➔ $trimmedReplace$note"))
         }
     }
 
@@ -413,7 +413,7 @@ class ReaderViewModel(
                 loadChapterInternal(prev.id, autoPlayIfTtsActive = shouldPlay)
             } else {
                 com.example.logging.AppLogger.i("ReaderViewModel", "prevChapter: first chapter reached")
-                _events.emit(ReaderEvent.ShowToast("First chapter reached."))
+                _events.send(ReaderEvent.ShowToast("First chapter reached."))
             }
         }
     }
@@ -431,9 +431,13 @@ class ReaderViewModel(
                 val shouldPlay = autoPlay || ttsManager.isPlaying()
                 loadChapterInternal(next.id, autoPlayIfTtsActive = shouldPlay)
             } else {
+                if (autoPlay) {
+                    repository.setChapterRead(chapter.id, true)
+                    _currentChapter.value = _currentChapter.value?.copy(read = true)
+                }
                 com.example.logging.AppLogger.i("ReaderViewModel", "nextChapter: last chapter reached")
                 ttsManager.stop()
-                _events.emit(ReaderEvent.ShowToast("Last chapter reached."))
+                _events.send(ReaderEvent.ShowToast("Last chapter reached."))
             }
         }
     }
@@ -602,8 +606,26 @@ class ReaderViewModel(
     }
 
     fun updateSettings(newSettings: ReaderSettings) {
+        val current = settings.value
         viewModelScope.launch {
-            settingsDataStore.saveAllSettings(newSettings)
+            if (newSettings.theme != current.theme) {
+                settingsDataStore.updateTheme(newSettings.theme)
+            }
+            if (newSettings.fontSize != current.fontSize) {
+                settingsDataStore.updateFontSize(newSettings.fontSize)
+            }
+            if (newSettings.lineHeight != current.lineHeight) {
+                settingsDataStore.updateLineHeight(newSettings.lineHeight)
+            }
+            if (newSettings.fontFamily != current.fontFamily) {
+                settingsDataStore.updateFontFamily(newSettings.fontFamily)
+            }
+            if (newSettings.maxWidth != current.maxWidth) {
+                settingsDataStore.updateMaxWidth(newSettings.maxWidth)
+            }
+            if (newSettings.splitLongParagraphs != current.splitLongParagraphs) {
+                settingsDataStore.updateSplitLongParagraphs(newSettings.splitLongParagraphs)
+            }
         }
     }
 

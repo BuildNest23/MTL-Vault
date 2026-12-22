@@ -66,10 +66,15 @@ object Mp4ChapterParser {
             val moov = readMoov(source) ?: return emptyList()
             val top = children(moov, 0, moov.size)
 
-            val chpl = parseChpl(moov, top)
-            if (chpl.isNotEmpty()) return finish(chpl)
+            val chpl = finish(parseChpl(moov, top))
+            val chap = finish(parseChapterTrack(source, moov, top))
 
-            finish(parseChapterTrack(source, moov, top))
+            when {
+                chpl.isEmpty() -> chap
+                chap.isEmpty() -> chpl
+                chap.size > chpl.size -> chap
+                else -> chpl
+            }
         } catch (e: Exception) {
             emptyList()
         } catch (e: OutOfMemoryError) {
@@ -114,10 +119,10 @@ object Mp4ChapterParser {
             } else if (size == 0L) {
                 size = (end - pos).toLong()
             }
-            if (size < header) break
-            val boxEnd = minOf(pos.toLong() + size, end.toLong()).toInt()
-            result.add(Box(type, pos + header, boxEnd))
+            if (size < header || size > (end - pos).toLong()) break
+            val boxEnd = pos + size.toInt()
             if (boxEnd <= pos) break
+            result.add(Box(type, pos + header, boxEnd))
             pos = boxEnd
         }
         return result
@@ -162,13 +167,16 @@ object Mp4ChapterParser {
                 size = total - pos
             }
             if (size < header) return null
+            val remaining = total - pos
 
             if (type == "moov") {
                 val contentSize = size - header
                 if (contentSize <= 0L || contentSize > MAX_MOOV_BYTES) return null
-                val available = minOf(contentSize, total - pos - header)
+                val available = minOf(contentSize, remaining - header)
+                if (available <= 0L) return null
                 return readFully(source, pos + header, available.toInt())
             }
+            if (size > remaining) return null
             pos += size
         }
         return null
@@ -223,7 +231,7 @@ object Mp4ChapterParser {
         }
         if (chapterTrackIds.isEmpty()) return emptyList()
 
-        // 2. Find that track and read its sample table.
+        // 2. Find the text/subtitle chapter track (ignoring vide chapter-artwork tracks) and read its sample table.
         for (trak in traks) {
             val tkhd = find(moov, trak, "tkhd") ?: continue
             if (tkhd.dataStart >= tkhd.end) continue
@@ -231,11 +239,21 @@ object Mp4ChapterParser {
             if (tkhd.dataStart + idOffset + 4 > tkhd.end) continue
             val trackId = u32(moov, tkhd.dataStart + idOffset)
             if (trackId !in chapterTrackIds) continue
+            if (!isTextChapterTrack(moov, trak)) continue
 
             val chapters = readTextTrack(source, moov, trak)
             if (chapters.isNotEmpty()) return chapters
         }
         return emptyList()
+    }
+
+    /** True if [trak] has a mdia/hdlr box whose handler_type is "text" or "sbtl". */
+    private fun isTextChapterTrack(moov: ByteArray, trak: Box): Boolean {
+        val mdia = find(moov, trak, "mdia") ?: return false
+        val hdlr = find(moov, mdia, "hdlr") ?: return false
+        if (hdlr.dataStart + 12 > hdlr.end) return false
+        val handlerType = ascii(moov, hdlr.dataStart + 8)
+        return handlerType == "text" || handlerType == "sbtl"
     }
 
     private fun readTextTrack(source: RandomAccessSource, moov: ByteArray, trak: Box): List<Mp4Chapter> {

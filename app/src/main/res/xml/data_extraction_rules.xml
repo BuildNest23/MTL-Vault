@@ -5,15 +5,15 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="file" path="logs/" />
+        <exclude domain="file" path="covers/" />
+        <exclude domain="sharedpref" path="app_logger_prefs.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="file" path="datastore/" />
+        <exclude domain="file" path="logs/" />
+        <exclude domain="file" path="covers/" />
+        <exclude domain="sharedpref" path="app_logger_prefs.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

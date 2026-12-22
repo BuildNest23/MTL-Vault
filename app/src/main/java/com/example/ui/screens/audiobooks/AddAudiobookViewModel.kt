@@ -5,11 +5,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.audio.AudioImportRules
 import com.example.audio.AudioImporter
+import com.example.audio.ChapterExtractor
 import com.example.audio.ChapterOptions
 import com.example.audio.DraftFile
 import com.example.audio.ImportDraft
 import com.example.data.repository.AudioRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -18,6 +22,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Where the import screen is in its flow. */
 enum class ImportPhase {
@@ -74,10 +79,7 @@ data class AddAudiobookUiState(
             return when {
                 d.files.size != 1 -> d.files.size
                 useEmbeddedChapters && d.embeddedChapterCount >= 2 -> d.embeddedChapterCount
-                splitByTime && d.totalDurationMs > 0L -> {
-                    val each = splitMinutes * 60_000L
-                    ((d.totalDurationMs + each - 1) / each).toInt().coerceAtLeast(1)
-                }
+                splitByTime && d.totalDurationMs > 0L -> ChapterExtractor.splitCount(d.totalDurationMs, splitMinutes)
                 else -> 1
             }
         }
@@ -113,14 +115,26 @@ class AddAudiobookViewModel(
     val saved: SharedFlow<String> = _saved.asSharedFlow()
 
     private var job: Job? = null
+    private var cleanupJob: Job? = null
+    private var trackedTreeUri: String? = null
+    private val trackedFileUris = LinkedHashSet<String>()
     private var finished = false
 
     // ------------------------------------------------------------------ Picking
 
-    fun scanFolder(treeUri: Uri) = scan { importer.scanFolder(treeUri) }
+    fun scanFolder(treeUri: Uri) {
+        if (_state.value.phase == ImportPhase.SCANNING || _state.value.phase == ImportPhase.SAVING) return
+        trackedTreeUri = treeUri.toString()
+        trackedFileUris.clear()
+        scan { importer.scanFolder(treeUri) }
+    }
 
     fun scanFiles(uris: List<Uri>) {
         if (uris.isEmpty()) return
+        if (_state.value.phase == ImportPhase.SCANNING || _state.value.phase == ImportPhase.SAVING) return
+        trackedTreeUri = null
+        trackedFileUris.clear()
+        uris.forEach { trackedFileUris.add(it.toString()) }
         scan { importer.scanFiles(uris) }
     }
 
@@ -129,9 +143,13 @@ class AddAudiobookViewModel(
         _state.update { AddAudiobookUiState(phase = ImportPhase.SCANNING) }
         job = viewModelScope.launch {
             try {
+                // Serialize against any in-flight permission release so re-picking the same
+                // folder/files never races with an earlier cancel/discard.
+                cleanupJob?.join()
                 val draft = work()
                 if (draft.files.isEmpty()) {
-                    discardDraft(draft)
+                    val (tree, files) = takeTrackedPermissions(draft)
+                    scheduleDiscard(tree, files)
                     val skipped = draft.skippedNames
                     _state.value = AddAudiobookUiState(
                         error = if (skipped.isEmpty()) {
@@ -141,11 +159,18 @@ class AddAudiobookViewModel(
                         }
                     )
                 } else {
+                    trackedTreeUri = draft.sourceTreeUri
+                    trackedFileUris.clear()
+                    if (draft.sourceTreeUri == null) {
+                        draft.files.forEach { trackedFileUris.add(it.uri) }
+                    }
                     _state.value = AddAudiobookUiState(phase = ImportPhase.REVIEW, draft = draft)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                val (tree, files) = takeTrackedPermissions(null)
+                scheduleDiscard(tree, files)
                 _state.value = AddAudiobookUiState(error = "Couldn't read that: ${e.message ?: "unknown problem"}")
             }
         }
@@ -179,15 +204,34 @@ class AddAudiobookViewModel(
         if (d.files.size <= 1 || index !in d.files.indices) return
         val removed = d.files[index]
         // Files picked one by one each hold their own permission. A folder holds one for all.
-        if (d.sourceTreeUri == null) discardDraft(d.copy(files = listOf(removed)))
+        if (d.sourceTreeUri == null) {
+            trackedFileUris.remove(removed.uri)
+            scheduleDiscard(null, listOf(removed.uri))
+        }
+        val remaining = d.files.toMutableList().also { it.removeAt(index) }
+        val singleRemaining = remaining.singleOrNull()
         editDraft { current ->
             val list = current.files.toMutableList().also { it.removeAt(index) }
             // The chapter count and .cue sheet belonged to the original single file
             current.copy(
                 files = list,
-                embeddedChapterCount = if (list.size == 1) current.embeddedChapterCount else 0,
+                embeddedChapterCount = 0,
                 cueText = if (list.size == 1) current.cueText else null
             )
+        }
+        if (singleRemaining != null) {
+            val cue = _state.value.draft?.cueText
+            viewModelScope.launch {
+                val count = importer.countEmbeddedChapters(singleRemaining, cue)
+                _state.update { s ->
+                    val cur = s.draft ?: return@update s
+                    if (cur.files.size == 1 && cur.files[0].uri == singleRemaining.uri) {
+                        s.copy(draft = cur.copy(embeddedChapterCount = count))
+                    } else {
+                        s
+                    }
+                }
+            }
         }
     }
 
@@ -214,18 +258,24 @@ class AddAudiobookViewModel(
         if (!s.canSave) return
         _state.update { it.copy(phase = ImportPhase.SAVING, error = null) }
         job = viewModelScope.launch {
+            var builtBookId: String? = null
             try {
                 val options = ChapterOptions(
                     useEmbeddedChapters = s.useEmbeddedChapters,
                     splitEveryMinutes = if (s.splitByTime && d.files.size == 1) s.splitMinutes else 0
                 )
                 val imported = importer.build(d, options)
+                builtBookId = imported.book.id
                 repository.addBook(imported.book, imported.files, imported.chapters)
                 finished = true
+                trackedTreeUri = null
+                trackedFileUris.clear()
                 _saved.tryEmit(imported.book.id)
             } catch (e: kotlinx.coroutines.CancellationException) {
+                builtBookId?.let { importer.deleteCover(it) }
                 throw e
             } catch (e: Exception) {
+                builtBookId?.let { importer.deleteCover(it) }
                 _state.update {
                     it.copy(phase = ImportPhase.REVIEW, error = "Couldn't save the book: ${e.message ?: "unknown problem"}")
                 }
@@ -237,28 +287,51 @@ class AddAudiobookViewModel(
     fun cancel() {
         // A book that is being saved must not be cancelled half-way
         if (_state.value.phase == ImportPhase.SAVING) return
-        job?.cancel()
-        _state.value.draft?.let { discardDraft(it) }
+        val activeJob = job
+        job = null
+        activeJob?.cancel()
+        val (tree, files) = takeTrackedPermissions(_state.value.draft)
         _state.value = AddAudiobookUiState()
+        scheduleDiscard(tree, files, waitFor = activeJob)
+    }
+
+    private fun takeTrackedPermissions(draft: ImportDraft?): Pair<String?, List<String>> {
+        val tree = draft?.sourceTreeUri ?: trackedTreeUri
+        val files = LinkedHashSet<String>(trackedFileUris)
+        if (tree == null && draft != null) {
+            draft.files.forEach { files.add(it.uri) }
+        }
+        trackedTreeUri = null
+        trackedFileUris.clear()
+        return tree to files.toList()
     }
 
     /**
-     * Gives back the read permission of a draft that was not saved, unless a book that is
-     * already in the app still uses the same folder or file.
+     * Gives back the read permission of a draft or cancelled scan, serialized on [viewModelScope]
+     * so subsequent scans wait for cleanup to complete.
      */
-    private fun discardDraft(draft: ImportDraft) {
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+    private fun scheduleDiscard(treeUri: String?, fileUris: List<String>, waitFor: Job? = null) {
+        if (treeUri == null && fileUris.isEmpty()) return
+        val previousCleanup = cleanupJob
+        cleanupJob = viewModelScope.launch {
+            previousCleanup?.join()
+            waitFor?.join()
+            releaseUnusedPermissions(treeUri, fileUris)
+        }
+    }
+
+    private suspend fun releaseUnusedPermissions(treeUri: String?, fileUris: List<String>) {
+        withContext(Dispatchers.IO) {
             try {
                 val used = HashSet<String>()
                 for (book in repository.getAllBooks()) {
                     book.sourceUri?.let { used.add(it) }
                     repository.getFiles(book.id).forEach { used.add(it.uri) }
                 }
-                val tree = draft.sourceTreeUri
-                if (tree != null) {
-                    if (tree !in used) importer.releasePermissions(tree, emptyList())
-                } else {
-                    importer.releasePermissions(null, draft.files.map { it.uri }.filter { it !in used })
+                val treeToRelease = treeUri?.takeIf { it !in used }
+                val filesToRelease = fileUris.filter { it !in used }
+                if (treeToRelease != null || filesToRelease.isNotEmpty()) {
+                    importer.releasePermissions(treeToRelease, filesToRelease)
                 }
             } catch (e: Exception) {
                 // Nothing more can be done. The permission just stays until the app is cleared.
@@ -267,8 +340,19 @@ class AddAudiobookViewModel(
     }
 
     override fun onCleared() {
-        // Leaving the screen without saving gives the folder permission back
-        if (!finished) _state.value.draft?.let { discardDraft(it) }
+        // Leaving the screen without saving gives back any folder or file permissions taken so far.
+        if (!finished) {
+            val activeJob = job
+            job = null
+            activeJob?.cancel()
+            val (tree, files) = takeTrackedPermissions(_state.value.draft)
+            if (tree != null || files.isNotEmpty()) {
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    activeJob?.join()
+                    releaseUnusedPermissions(tree, files)
+                }
+            }
+        }
         super.onCleared()
     }
 }

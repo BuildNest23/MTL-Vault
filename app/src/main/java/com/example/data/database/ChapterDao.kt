@@ -1,10 +1,9 @@
 package com.example.data.database
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import com.example.data.database.entities.ChapterEntity
 import com.example.data.model.ChapterSummary
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +21,9 @@ interface ChapterDao {
 
     @Query("SELECT * FROM chapters WHERE novelId = :novelId ORDER BY orderIndex ASC")
     suspend fun getChaptersForNovelSync(novelId: String): List<ChapterEntity>
+
+    @Query("SELECT * FROM chapters WHERE novelId = :novelId ORDER BY orderIndex ASC LIMIT 1")
+    suspend fun getFirstChapterForNovelSync(novelId: String): ChapterEntity?
 
     @Query("SELECT * FROM chapters WHERE id = :id LIMIT 1")
     fun getChapterById(id: String): Flow<ChapterEntity?>
@@ -44,10 +46,10 @@ interface ChapterDao {
     @Query("SELECT MAX(orderIndex) FROM chapters WHERE novelId = :novelId")
     suspend fun getMaxOrderIndex(novelId: String): Int?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertChapter(chapter: ChapterEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertChapters(chapters: List<ChapterEntity>)
 
     @Update

@@ -3,20 +3,30 @@ package com.example.tts.gemini
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Error from the Gemini speech API. */
-class GeminiTtsException(message: String, val httpCode: Int? = null) : IOException(message)
+class GeminiTtsException(
+    message: String,
+    val httpCode: Int? = null,
+    val retryAfterMs: Long? = null
+) : IOException(message)
 
 /**
  * Talks to the Gemini 2.5 text-to-speech API (`generateContent` with `responseModalities: ["AUDIO"]`)
@@ -37,7 +47,28 @@ class GeminiTtsClient(
     private companion object {
         const val BASE = "https://generativelanguage.googleapis.com/v1beta/models/"
         const val MAX_RETRIES = 2
+        const val MAX_RETRY_AFTER_MS = 15_000L
+        val RATE_REGEX = Regex("rate=(\\d+)")
     }
+
+    private suspend fun executeCancellable(request: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = http.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
 
     /** [voice] is "Name" or "Name~style" (see GeminiVoices.STYLE_SEPARATOR). */
     suspend fun synthesize(text: String, voice: String): ByteArray = withContext(Dispatchers.IO) {
@@ -59,7 +90,9 @@ class GeminiTtsClient(
                 val retryable = code == 429 || (code != null && code >= 500) || code == null
                 if (!retryable || attempt >= MAX_RETRIES) break
                 attempt++
-                delay(800L * attempt)
+                val waitMs = e.retryAfterMs?.coerceIn(500L, MAX_RETRY_AFTER_MS)
+                    ?: (if (code == 429) 2_000L * attempt else 800L * attempt)
+                delay(waitMs)
             }
         }
         throw lastError ?: GeminiTtsException("Gemini request failed")
@@ -98,7 +131,7 @@ class GeminiTtsClient(
             )
     }
 
-    private fun requestOnce(key: String, body: String): ByteArray {
+    private suspend fun requestOnce(key: String, body: String): ByteArray {
         val modelName = GeminiVoices.normalizeModel(model())
         val endpoint = "$BASE$modelName:generateContent".toHttpUrlOrNull()
             ?: throw GeminiTtsException("Invalid Gemini model endpoint.", null)
@@ -108,7 +141,7 @@ class GeminiTtsClient(
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
         try {
-            http.newCall(request).execute().use { response ->
+            executeCancellable(request).use { response ->
                 val raw = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val msg = try {
@@ -116,6 +149,7 @@ class GeminiTtsClient(
                     } catch (e: Exception) {
                         ""
                     }
+                    val retryAfterMs = response.header("Retry-After")?.trim()?.toLongOrNull()?.let { it * 1000L }
                     val hint = when (response.code) {
                         400 -> "Gemini rejected the request"
                         401, 403 -> "Gemini API key not accepted"
@@ -123,7 +157,11 @@ class GeminiTtsClient(
                         429 -> "Gemini rate limit or quota reached"
                         else -> "Gemini error ${response.code}"
                     }
-                    throw GeminiTtsException(if (msg.isBlank()) hint else "$hint: ${msg.take(160)}", response.code)
+                    throw GeminiTtsException(
+                        if (msg.isBlank()) hint else "$hint: ${msg.take(160)}",
+                        response.code,
+                        retryAfterMs
+                    )
                 }
                 return decodeAudio(raw)
             }
@@ -150,9 +188,14 @@ class GeminiTtsClient(
             val data = inline.optString("data")
             if (data.isEmpty()) continue
             val mime = inline.optString("mimeType", inline.optString("mime_type", ""))
-            val bytes = Base64.decode(data, Base64.DEFAULT)
+            val bytes = try {
+                Base64.decode(data, Base64.DEFAULT)
+            } catch (e: IllegalArgumentException) {
+                throw GeminiTtsException("Gemini returned corrupt audio data", 200)
+            }
+            if (bytes.isEmpty()) continue
             if (bytes.size > 4 && String(bytes, 0, 4, Charsets.ISO_8859_1) == "RIFF") return bytes
-            val rate = Regex("rate=(\\d+)").find(mime)?.groupValues?.get(1)?.toIntOrNull() ?: 24000
+            val rate = RATE_REGEX.find(mime)?.groupValues?.get(1)?.toIntOrNull() ?: 24000
             return pcmToWav(bytes, rate)
         }
         throw GeminiTtsException("Gemini returned no audio", 200)
@@ -188,7 +231,12 @@ class GeminiTtsClient(
     }
 
     fun close() {
-        http.dispatcher.executorService.shutdown()
-        http.connectionPool.evictAll()
+        try {
+            http.dispatcher.cancelAll()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        } catch (_: Exception) {
+            // best effort
+        }
     }
 }

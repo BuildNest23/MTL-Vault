@@ -53,6 +53,8 @@ class NovelRepository(
 
     suspend fun getChaptersForNovelSync(novelId: String): List<ChapterEntity> = chapterDao.getChaptersForNovelSync(novelId)
 
+    suspend fun getFirstChapterForNovelSync(novelId: String): ChapterEntity? = chapterDao.getFirstChapterForNovelSync(novelId)
+
     fun getChapterById(chapterId: String): Flow<ChapterEntity?> = chapterDao.getChapterById(chapterId)
 
     suspend fun getChapterByIdSync(chapterId: String): ChapterEntity? = chapterDao.getChapterByIdSync(chapterId)
@@ -153,15 +155,17 @@ class NovelRepository(
 
     /** Saves an edited title and text without touching read state or reading position. */
     suspend fun updateChapterText(chapter: ChapterEntity, title: String, content: String) = withContext(Dispatchers.IO) {
+        inTransaction {
+            chapterDao.updateChapterText(
+                chapterId = chapter.id,
+                title = title,
+                content = content,
+                wordCount = ChapterSplitter.countWords(content),
+                updatedAt = System.currentTimeMillis()
+            )
+            touchNovelKeepingProgress(chapter.novelId, chapter.id)
+        }
         ReplacementEngine.invalidateChapter(chapter.id)
-        chapterDao.updateChapterText(
-            chapterId = chapter.id,
-            title = title,
-            content = content,
-            wordCount = ChapterSplitter.countWords(content),
-            updatedAt = System.currentTimeMillis()
-        )
-        touchNovelKeepingProgress(chapter.novelId, chapter.id)
     }
 
     /**
@@ -196,22 +200,27 @@ class NovelRepository(
 
     suspend fun deleteChapters(novelId: String, ids: List<String>) = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext
-        val runBlock: suspend () -> Unit = {
-            // Remember where the deleted block started, before the rows are gone
-            val firstDeletedOrder = ids.chunked(500)
-                .mapNotNull { chunk -> chapterDao.getMinOrderIndexForIds(chunk) }
-                .minOrNull()
+        inTransaction {
+            val idSet = ids.toSet()
+            // Read novel.lastChapterId and its exact orderIndex BEFORE deleting any rows
+            val novel = novelDao.getNovelByIdSync(novelId)
+            val lastChapterId = novel?.lastChapterId
+            val lastChapterWasDeleted = lastChapterId != null && idSet.contains(lastChapterId)
+            val deletedLastOrder = if (lastChapterWasDeleted) {
+                chapterDao.getChapterByIdSync(lastChapterId!!)?.orderIndex
+            } else {
+                null
+            }
+
             // Delete in chunks of 500 ids to avoid SQLite variable limit
             ids.chunked(500).forEach { chunk ->
                 chapterDao.deleteChaptersByIds(chunk)
             }
 
             // Set novel.lastChapterId to the nearest following chapter (else the last one) if it was deleted
-            val novel = novelDao.getNovelByIdSync(novelId)
-            val idSet = ids.toSet()
-            if (novel != null && novel.lastChapterId != null && idSet.contains(novel.lastChapterId)) {
+            if (lastChapterWasDeleted) {
                 val fallbackChapterId =
-                    (if (firstDeletedOrder != null) chapterDao.getFirstChapterIdFrom(novelId, firstDeletedOrder) else null)
+                    (if (deletedLastOrder != null) chapterDao.getFirstChapterIdFrom(novelId, deletedLastOrder) else null)
                         ?: chapterDao.getLastChapterId(novelId)
                 novelDao.updateLastChapter(novelId, fallbackChapterId)
             }
@@ -220,14 +229,6 @@ class NovelRepository(
             ids.forEach { id ->
                 ReplacementEngine.invalidateChapter(id)
             }
-        }
-
-        if (database != null) {
-            database.withTransaction {
-                runBlock()
-            }
-        } else {
-            runBlock()
         }
     }
 
@@ -347,17 +348,13 @@ class NovelRepository(
         }
 
         var highestNumber: Int? = null
-        val chapterPattern = Regex("""(?i)\b(?:chapter|ch|chapitre|capitulo|capítulo|ch\.)\s*(\d+)\b""")
-        val fallbackNumberPattern = Regex("""\b(\d+)\b""")
 
         for (title in titles) {
-            val chapterMatch = chapterPattern.find(title)
+            val chapterMatch = CHAPTER_NUMBER_PATTERN.find(title)
             val num = if (chapterMatch != null) {
                 chapterMatch.groupValues[1].toIntOrNull()
             } else {
-                fallbackNumberPattern.findAll(title)
-                    .mapNotNull { it.groupValues[1].toIntOrNull() }
-                    .maxOrNull()
+                FALLBACK_LEADING_NUMBER_PATTERN.find(title)?.groupValues?.get(1)?.toIntOrNull()
             }
 
             if (num != null) {
@@ -396,27 +393,30 @@ class NovelRepository(
         quotePreview: String
     ): Boolean = withContext(Dispatchers.IO) {
         val dao = annotationDao ?: return@withContext false
-        val existing = dao.findAtParagraph(chapterId, paragraphIndex, NovelAnnotationEntity.TYPE_BOOKMARK)
-        if (existing != null) {
-            dao.deleteById(existing.id)
-            false
-        } else {
-            val now = System.currentTimeMillis()
-            dao.upsert(
-                NovelAnnotationEntity(
-                    id = "bm_${now}_${UUID.randomUUID().toString().take(6)}",
-                    novelId = novelId,
-                    chapterId = chapterId,
-                    paragraphIndex = paragraphIndex.coerceAtLeast(0),
-                    type = NovelAnnotationEntity.TYPE_BOOKMARK,
-                    quoteText = quotePreview.trim().take(240),
-                    colorKey = "amber",
-                    note = "",
-                    createdAt = now,
-                    updatedAt = now
+        val safeParagraphIndex = paragraphIndex.coerceAtLeast(0)
+        inTransaction {
+            val existing = dao.findAtParagraph(chapterId, safeParagraphIndex, NovelAnnotationEntity.TYPE_BOOKMARK)
+            if (existing != null) {
+                dao.deleteById(existing.id)
+                false
+            } else {
+                val now = System.currentTimeMillis()
+                dao.upsert(
+                    NovelAnnotationEntity(
+                        id = "bm_${now}_${UUID.randomUUID().toString().take(6)}",
+                        novelId = novelId,
+                        chapterId = chapterId,
+                        paragraphIndex = safeParagraphIndex,
+                        type = NovelAnnotationEntity.TYPE_BOOKMARK,
+                        quoteText = quotePreview.trim().take(240),
+                        colorKey = "amber",
+                        note = "",
+                        createdAt = now,
+                        updatedAt = now
+                    )
                 )
-            )
-            true
+                true
+            }
         }
     }
 
@@ -471,16 +471,18 @@ class NovelRepository(
         val dao = shelfDao ?: return@withContext null
         val trimmed = name.trim()
         if (trimmed.isBlank()) return@withContext null
-        val now = System.currentTimeMillis()
-        val nextOrder = (dao.getMaxSortOrder() ?: -1) + 1
-        val shelf = ShelfEntity(
-            id = "shelf_${now}_${UUID.randomUUID().toString().take(6)}",
-            name = trimmed.take(40),
-            sortOrder = nextOrder,
-            createdAt = now
-        )
-        dao.upsertShelf(shelf)
-        shelf
+        inTransaction {
+            val now = System.currentTimeMillis()
+            val nextOrder = (dao.getMaxSortOrder() ?: -1) + 1
+            val shelf = ShelfEntity(
+                id = "shelf_${now}_${UUID.randomUUID().toString().take(6)}",
+                name = trimmed.take(40),
+                sortOrder = nextOrder,
+                createdAt = now
+            )
+            dao.upsertShelf(shelf)
+            shelf
+        }
     }
 
     suspend fun renameShelf(shelfId: String, newName: String) = withContext(Dispatchers.IO) {
@@ -498,13 +500,15 @@ class NovelRepository(
      */
     suspend fun toggleNovelShelf(novelId: String, shelfId: String): Boolean = withContext(Dispatchers.IO) {
         val dao = shelfDao ?: return@withContext false
-        val exists = dao.membershipCount(novelId, shelfId) > 0
-        if (exists) {
-            dao.removeNovelFromShelf(novelId, shelfId)
-            false
-        } else {
-            dao.addNovelToShelf(NovelShelfCrossRef(novelId = novelId, shelfId = shelfId))
-            true
+        inTransaction {
+            val exists = dao.membershipCount(novelId, shelfId) > 0
+            if (exists) {
+                dao.removeNovelFromShelf(novelId, shelfId)
+                false
+            } else {
+                dao.addNovelToShelf(NovelShelfCrossRef(novelId = novelId, shelfId = shelfId))
+                true
+            }
         }
     }
 
@@ -520,9 +524,11 @@ class NovelRepository(
         val settings = settingsDataStore.settingsFlow.first()
         val rulesActive = novel.replacementsEnabled && settings.replacementsEnabled && novel.replacements.isNotBlank()
         val rules = if (rulesActive) ReplacementEngine.parseRules(novel.replacements) else emptyList()
+        val isAsciiOnly = needle.all { it.code < 128 }
 
-        // If replacement rules are active, scan all chapters so replaced character/term names match.
-        val candidateChapters = if (rulesActive) {
+        // SQLite LIKE is ASCII-only case-insensitive and searches raw text before replacement rules.
+        // Scan all chapters whenever replacement rules are active or the query has non-ASCII characters.
+        val candidateChapters = if (rulesActive || !isAsciiOnly) {
             chapterDao.getChaptersForNovelSync(novelId)
         } else {
             chapterDao.searchChaptersInNovel(novelId, NovelSearchEngine.toLikePattern(needle))
@@ -557,28 +563,29 @@ class NovelRepository(
         val needle = query.trim()
         if (needle.isEmpty()) return@withContext emptyList()
 
-        val novelsById = novelDao.getAllNovels().first().associateBy { it.id }
-        if (novelsById.isEmpty()) return@withContext emptyList()
+        // Ordered by updatedAt DESC so recently read novels surface first.
+        val novels = novelDao.getAllNovels().first()
+        if (novels.isEmpty()) return@withContext emptyList()
+        val novelsById = novels.associateBy { it.id }
 
         val settings = settingsDataStore.settingsFlow.first()
-        val candidates = chapterDao.searchChaptersAcrossLibrary(
-            pattern = NovelSearchEngine.toLikePattern(needle),
-            limit = 120
-        )
-
+        val isAsciiOnly = needle.all { it.code < 128 }
         val rulesCache = HashMap<String, List<com.example.replacement.ReplacementRule>>()
-        val results = mutableListOf<NovelSearchHit>()
-        for (chapter in candidates) {
-            if (results.size >= maxHits) break
-            val novel = novelsById[chapter.novelId] ?: continue
-            val rules = rulesCache.getOrPut(novel.id) {
+        fun rulesFor(novel: NovelEntity): List<com.example.replacement.ReplacementRule> =
+            rulesCache.getOrPut(novel.id) {
                 if (novel.replacementsEnabled && settings.replacementsEnabled && novel.replacements.isNotBlank()) {
                     ReplacementEngine.parseRules(novel.replacements)
                 } else {
                     emptyList()
                 }
             }
-            val rendered = renderForExport(chapter.content, rules)
+
+        val results = mutableListOf<NovelSearchHit>()
+        val seenChapterIds = HashSet<String>()
+
+        fun scanChapter(novel: NovelEntity, chapter: ChapterEntity) {
+            if (!seenChapterIds.add(chapter.id)) return
+            val rendered = renderForExport(chapter.content, rulesFor(novel))
             val hits = NovelSearchEngine.searchChapterText(
                 novelId = novel.id,
                 novelTitle = novel.title,
@@ -594,6 +601,43 @@ class NovelRepository(
                 results.add(hit)
             }
         }
+
+        if (isAsciiOnly) {
+            // Fast SQL pre-filter for raw text matches across all novels.
+            val candidates = chapterDao.searchChaptersAcrossLibrary(
+                pattern = NovelSearchEngine.toLikePattern(needle),
+                limit = 120
+            )
+            for (chapter in candidates) {
+                if (results.size >= maxHits) break
+                val novel = novelsById[chapter.novelId] ?: continue
+                scanChapter(novel, chapter)
+            }
+
+            // Also scan novels with active replacement rules (one novel at a time) so replaced
+            // character/term names match even when absent from raw chapter text.
+            for (novel in novels) {
+                if (results.size >= maxHits) break
+                if (rulesFor(novel).isEmpty()) continue
+                val chapters = chapterDao.getChaptersForNovelSync(novel.id)
+                for (chapter in chapters) {
+                    if (results.size >= maxHits) break
+                    scanChapter(novel, chapter)
+                }
+            }
+        } else {
+            // SQLite LIKE is case-sensitive for non-ASCII Unicode characters; scan one novel at a time
+            // using Kotlin's Unicode-aware case-insensitive matcher.
+            for (novel in novels) {
+                if (results.size >= maxHits) break
+                val chapters = chapterDao.getChaptersForNovelSync(novel.id)
+                for (chapter in chapters) {
+                    if (results.size >= maxHits) break
+                    scanChapter(novel, chapter)
+                }
+            }
+        }
+
         results
     }
 
@@ -601,9 +645,16 @@ class NovelRepository(
      * Writes the whole library to [out] without ever holding more than one novel in memory.
      * [readCover] gives the bytes of a saved cover picture so it is included in the backup.
      */
-    suspend fun writeBackup(out: java.io.OutputStream, readCover: (String) -> ByteArray?) = withContext(Dispatchers.IO) {
+    suspend fun writeBackup(
+        out: java.io.OutputStream,
+        readCover: (String) -> ByteArray?,
+        voiceCasts: Map<String, Map<String, String>>? = null
+    ) = withContext(Dispatchers.IO) {
         val novels = novelDao.getAllNovels().first()
         val settings = settingsDataStore.settingsFlow.first()
+        val appAppearance = settingsDataStore.appAppearanceFlow.first()
+        val libraryGridColumns = settingsDataStore.libraryGridColumnsFlow.first()
+        val hideReadChapters = settingsDataStore.hideReadChaptersFlow.first()
         val shelves = shelfDao?.getAllShelvesSync() ?: emptyList()
         val memberships = shelfDao?.getAllMembershipsSync() ?: emptyList()
         BackupRestoreManager.writeBackupStream(
@@ -614,7 +665,11 @@ class NovelRepository(
             readCover = readCover,
             loadAnnotations = { id -> annotationDao?.getForNovelSync(id) ?: emptyList() },
             shelves = shelves,
-            shelfMemberships = memberships
+            shelfMemberships = memberships,
+            appAppearance = appAppearance,
+            libraryGridColumns = libraryGridColumns,
+            hideReadChapters = hideReadChapters,
+            voiceCasts = voiceCasts
         )
     }
 
@@ -625,9 +680,21 @@ class NovelRepository(
      */
     suspend fun restoreFromBackup(
         input: java.io.InputStream,
-        saveCover: (novelId: String, bytes: ByteArray) -> String?
+        saveCover: (novelId: String, bytes: ByteArray) -> String?,
+        onVoiceCasts: ((Map<String, Map<String, String>>) -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
         var restoredSettings: com.example.data.model.ReaderSettings? = null
+        var hasTtsEngine = false
+        var restoredAppearance: com.example.ui.theme.AppAppearance? = null
+        var restoredGridColumns: Int? = null
+        var restoredHideRead: Boolean? = null
+        var restoredVoiceCasts: Map<String, Map<String, String>>? = null
+        val writtenCoverUris = mutableListOf<String>()
+
+        val trackedSaveCover: (String, ByteArray) -> String? = { novelId, bytes ->
+            saveCover(novelId, bytes)?.also { uri -> writtenCoverUris.add(uri) }
+        }
+
         val performDbRestore: suspend () -> Unit = {
             shelfDao?.deleteAllMemberships()
             shelfDao?.deleteAllShelves()
@@ -636,7 +703,7 @@ class NovelRepository(
             novelDao.deleteAllNovels()
             restoredSettings = BackupRestoreManager.readBackupStream(
                 input = input,
-                saveCover = saveCover,
+                saveCover = trackedSaveCover,
                 onShelves = { shelves, memberships ->
                     if (shelves.isNotEmpty()) {
                         shelfDao?.insertShelves(shelves)
@@ -644,7 +711,14 @@ class NovelRepository(
                     if (memberships.isNotEmpty()) {
                         memberships.chunked(200).forEach { shelfDao?.insertMemberships(it) }
                     }
-                }
+                },
+                onSettingsMetadata = { present -> hasTtsEngine = present },
+                onAppSettings = { appearance, gridCols, hideRead ->
+                    restoredAppearance = appearance
+                    restoredGridColumns = gridCols
+                    restoredHideRead = hideRead
+                },
+                onVoiceCasts = { casts -> restoredVoiceCasts = casts }
             ) { item ->
                 novelDao.insertNovel(item.novel)
                 // Insert in slices so a huge novel never builds one enormous SQL batch
@@ -654,19 +728,32 @@ class NovelRepository(
                 }
             }
         }
-        if (database != null) {
-            database.withTransaction { performDbRestore() }
-        } else {
-            performDbRestore()
+        try {
+            if (database != null) {
+                database.withTransaction { performDbRestore() }
+            } else {
+                performDbRestore()
+            }
+        } catch (t: Throwable) {
+            // Roll back any newly saved cover files so a failed restore leaves no orphaned files
+            for (uriStr in writtenCoverUris) {
+                try {
+                    if (uriStr.startsWith("file://")) {
+                        val file = java.io.File(java.net.URI(uriStr))
+                        if (file.isFile) file.delete()
+                    }
+                } catch (_: Exception) {}
+            }
+            throw t
         }
         ReplacementEngine.invalidateCache()
         restoredSettings?.let { restored ->
-            // Fall back to current values for older backups that omitted Edge settings,
-            // and keep phone-local diagnostics / device-specific speech engine choices.
+            // Fall back to current values for older backups that omitted ttsEngine/Edge settings,
+            // while still honoring an explicit ttsEngine = "" (Phone voice) when present in JSON.
             val current = settingsDataStore.settingsFlow.first()
             settingsDataStore.saveAllSettings(
                 restored.copy(
-                    ttsEngine = if (restored.ttsEngine.isBlank()) current.ttsEngine else restored.ttsEngine,
+                    ttsEngine = if (hasTtsEngine) restored.ttsEngine else current.ttsEngine,
                     edgeVoice = if (restored.edgeVoice.isBlank()) current.edgeVoice else restored.edgeVoice,
                     detailedLogging = current.detailedLogging,
                     // Engines and their voices are specific to this phone
@@ -674,6 +761,17 @@ class NovelRepository(
                     ttsVoice = current.ttsVoice
                 )
             )
+        }
+        if (restoredAppearance != null || restoredGridColumns != null || restoredHideRead != null) {
+            val appearanceToSave = restoredAppearance ?: settingsDataStore.appAppearanceFlow.first()
+            settingsDataStore.restoreAppAppearance(
+                appearance = appearanceToSave,
+                libraryGridColumns = restoredGridColumns,
+                hideReadChapters = restoredHideRead
+            )
+        }
+        restoredVoiceCasts?.let { casts ->
+            onVoiceCasts?.invoke(casts)
         }
     }
 
@@ -702,5 +800,11 @@ class NovelRepository(
     /** Removes any orphaned chapters whose novel is no longer in the database. */
     suspend fun pruneOrphanedStats(): Int = withContext(Dispatchers.IO) {
         chapterDao.deleteOrphanedChapters()
+    }
+
+    companion object {
+        private val CHAPTER_NUMBER_PATTERN =
+            Regex("""(?i)\b(?:chapter|ch|chapitre|capitulo|capítulo|ch\.)\s*(\d+)\b""")
+        private val FALLBACK_LEADING_NUMBER_PATTERN = Regex("""^\s*(\d+)\b""")
     }
 }

@@ -6,6 +6,10 @@ import com.example.data.database.entities.NovelEntity
 import com.example.data.database.entities.NovelShelfCrossRef
 import com.example.data.database.entities.ShelfEntity
 import com.example.data.model.ReaderSettings
+import com.example.ui.theme.AppAppearance
+import com.example.ui.theme.AppFontPreset
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.MattePalette
 import android.util.Base64
 import android.util.JsonReader
 import android.util.JsonToken
@@ -19,12 +23,22 @@ import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+
+data class BackupAppSettings(
+    val appAppearance: AppAppearance = AppAppearance(),
+    val libraryGridColumns: Int? = null,
+    val hideReadChapters: Boolean? = null
+)
 
 data class BackupData(
     val novels: List<NovelWithChaptersBackup>,
     val settings: ReaderSettings?,
     val shelves: List<ShelfEntity> = emptyList(),
-    val shelfMemberships: List<NovelShelfCrossRef> = emptyList()
+    val shelfMemberships: List<NovelShelfCrossRef> = emptyList(),
+    val appSettings: BackupAppSettings? = null,
+    val voiceCasts: Map<String, Map<String, String>> = emptyMap()
 )
 
 data class NovelWithChaptersBackup(
@@ -35,16 +49,35 @@ data class NovelWithChaptersBackup(
 
 object BackupRestoreManager {
 
+    private fun formatUtcTimestamp(): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date())
+    }
+
+    private fun fallbackNovelId(): String =
+        "n_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+
+    private fun fallbackChapterId(): String =
+        "c_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+
+    private fun fallbackAnnotationId(): String =
+        "ann_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
+
     fun generateBackupJson(
         novelsWithChapters: List<NovelWithChaptersBackup>,
         settings: ReaderSettings,
         shelves: List<ShelfEntity> = emptyList(),
-        shelfMemberships: List<NovelShelfCrossRef> = emptyList()
+        shelfMemberships: List<NovelShelfCrossRef> = emptyList(),
+        appAppearance: AppAppearance? = null,
+        libraryGridColumns: Int? = null,
+        hideReadChapters: Boolean? = null,
+        voiceCasts: Map<String, Map<String, String>>? = null
     ): String {
         val root = JSONObject()
         root.put("app", "MTLVault")
         root.put("version", 1)
-        root.put("exportedAt", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date()))
+        root.put("exportedAt", formatUtcTimestamp())
 
         val dataObj = JSONObject()
 
@@ -109,7 +142,7 @@ object BackupRestoreManager {
         }
         dataObj.put("novels", novelsArray)
 
-        // Settings
+        // Settings (non-secret API settings included; API keys are NEVER written to backups)
         val settingsObj = JSONObject()
         settingsObj.put("theme", settings.theme)
         settingsObj.put("fontSize", settings.fontSize)
@@ -120,12 +153,47 @@ object BackupRestoreManager {
         settingsObj.put("ttsPitch", settings.ttsPitch.toDouble())
         settingsObj.put("ttsVoice", settings.ttsVoice)
         settingsObj.put("ttsEngine", settings.ttsEngine)
+        settingsObj.put("apiType", settings.effectiveApiType)
+        settingsObj.put("apiUrl", settings.apiUrl)
+        settingsObj.put("openaiModel", settings.openaiModel)
+        settingsObj.put("openaiVoice", settings.openaiVoice)
+        settingsObj.put("geminiModel", settings.geminiModel)
+        settingsObj.put("geminiVoice", settings.geminiVoice)
         settingsObj.put("edgeVoice", settings.edgeVoice)
         settingsObj.put("edgeWifiOnly", settings.edgeWifiOnly)
         settingsObj.put("continueReading", settings.continueReading)
         settingsObj.put("replacementsEnabled", settings.replacementsEnabled)
         settingsObj.put("splitLongParagraphs", settings.splitLongParagraphs)
         dataObj.put("settings", settingsObj)
+
+        if (appAppearance != null) {
+            val appearanceObj = JSONObject()
+            appearanceObj.put("themeMode", appAppearance.themeMode.key)
+            appearanceObj.put("mattePalette", appAppearance.mattePalette.key)
+            appearanceObj.put("fontPreset", appAppearance.fontPreset.key)
+            appearanceObj.put("dynamicColor", appAppearance.dynamicColor)
+            dataObj.put("appAppearance", appearanceObj)
+        }
+        if (libraryGridColumns != null) {
+            dataObj.put("libraryGridColumns", libraryGridColumns)
+        }
+        if (hideReadChapters != null) {
+            dataObj.put("hideReadChapters", hideReadChapters)
+        }
+        if (!voiceCasts.isNullOrEmpty()) {
+            val castsObj = JSONObject()
+            for ((provider, entries) in voiceCasts) {
+                if (entries.isEmpty()) continue
+                val providerObj = JSONObject()
+                for ((k, v) in entries) {
+                    providerObj.put(k, v)
+                }
+                castsObj.put(provider, providerObj)
+            }
+            if (castsObj.length() > 0) {
+                dataObj.put("voiceCasts", castsObj)
+            }
+        }
 
         if (shelves.isNotEmpty()) {
             val shelvesArray = JSONArray()
@@ -172,7 +240,7 @@ object BackupRestoreManager {
             val novelsArray = dataObj.getJSONArray("novels")
             for (i in 0 until novelsArray.length()) {
                 val novelObj = novelsArray.getJSONObject(i)
-                val novelId = novelObj.optString("id", "n_${System.currentTimeMillis()}_$i")
+                val novelId = novelObj.optString("id", "").takeIf { it.isNotBlank() } ?: fallbackNovelId()
                 val novel = NovelEntity(
                     id = novelId,
                     title = novelObj.optString("title", "Untitled Novel"),
@@ -194,8 +262,13 @@ object BackupRestoreManager {
                     val chaptersArray = novelObj.getJSONArray("chapters")
                     for (j in 0 until chaptersArray.length()) {
                         val chObj = chaptersArray.getJSONObject(j)
-                        val chId = chObj.optString("id", "c_${System.currentTimeMillis()}_${j}")
-                        val savedProgress = progressObj?.optInt(chId, 0) ?: chObj.optInt("scrollPosition", 0)
+                        val chId = chObj.optString("id", "").takeIf { it.isNotBlank() } ?: fallbackChapterId()
+                        val rawScroll = chObj.optInt("scrollPosition", 0)
+                        val savedProgress = if (progressObj != null && progressObj.has(chId) && !progressObj.isNull(chId)) {
+                            progressObj.optInt(chId, rawScroll)
+                        } else {
+                            rawScroll
+                        }
                         val readingParagraphIndex = chObj.optInt("readingParagraphIndex", 0)
                         val content = chObj.optString("content", "")
                         val wc = if (chObj.has("wordCount")) chObj.getInt("wordCount") else ChapterSplitter.countWords(content)
@@ -226,7 +299,7 @@ object BackupRestoreManager {
                         if (chId.isBlank()) continue
                         annotationsList.add(
                             NovelAnnotationEntity(
-                                id = annObj.optString("id", "ann_${System.currentTimeMillis()}_$k"),
+                                id = annObj.optString("id", "").takeIf { it.isNotBlank() } ?: fallbackAnnotationId(),
                                 novelId = novelId,
                                 chapterId = chId,
                                 paragraphIndex = annObj.optInt("paragraphIndex", 0),
@@ -249,6 +322,14 @@ object BackupRestoreManager {
         var parsedSettings: ReaderSettings? = null
         if (dataObj.has("settings")) {
             val sObj = dataObj.getJSONObject("settings")
+            val rawEngine = sObj.optString("ttsEngine", "")
+            val rawApiType = sObj.optString("apiType", "")
+            val effectiveType = when {
+                rawApiType == "gemini" -> "gemini"
+                rawApiType == "openai" -> "openai"
+                rawEngine == "gemini" -> "gemini"
+                else -> "openai"
+            }
             parsedSettings = ReaderSettings(
                 theme = sObj.optString("theme", "light"),
                 fontSize = sObj.optInt("fontSize", 18),
@@ -258,13 +339,61 @@ object BackupRestoreManager {
                 ttsRate = sObj.optDouble("ttsRate", 1.0).toFloat(),
                 ttsPitch = sObj.optDouble("ttsPitch", 1.0).toFloat(),
                 ttsVoice = sObj.optString("ttsVoice", ""),
-                ttsEngine = sObj.optString("ttsEngine", ""),
+                ttsEngine = rawEngine,
+                apiType = effectiveType,
+                apiUrl = sObj.optString("apiUrl", ""),
+                openaiModel = sObj.optString("openaiModel", ""),
+                openaiVoice = sObj.optString("openaiVoice", ""),
+                geminiModel = sObj.optString("geminiModel", ""),
+                geminiVoice = sObj.optString("geminiVoice", ""),
                 edgeVoice = sObj.optString("edgeVoice", ""),
                 edgeWifiOnly = sObj.optBoolean("edgeWifiOnly", false),
                 continueReading = sObj.optBoolean("continueReading", true),
                 replacementsEnabled = sObj.optBoolean("replacementsEnabled", true),
                 splitLongParagraphs = sObj.optString("splitLongParagraphs", "medium")
             )
+        }
+
+        val parsedAppearance = dataObj.optJSONObject("appAppearance")?.let { aObj ->
+            AppAppearance(
+                themeMode = AppThemeMode.fromKey(aObj.optString("themeMode", "")),
+                mattePalette = MattePalette.fromKey(aObj.optString("mattePalette", "")),
+                fontPreset = AppFontPreset.fromKey(aObj.optString("fontPreset", "")),
+                dynamicColor = aObj.optBoolean("dynamicColor", false)
+            )
+        }
+        val parsedGridCols = if (dataObj.has("libraryGridColumns") && !dataObj.isNull("libraryGridColumns")) {
+            dataObj.optInt("libraryGridColumns")
+        } else null
+        val parsedHideRead = if (dataObj.has("hideReadChapters") && !dataObj.isNull("hideReadChapters")) {
+            dataObj.optBoolean("hideReadChapters")
+        } else null
+        val parsedAppSettings = if (parsedAppearance != null || parsedGridCols != null || parsedHideRead != null) {
+            BackupAppSettings(
+                appAppearance = parsedAppearance ?: AppAppearance(),
+                libraryGridColumns = parsedGridCols,
+                hideReadChapters = parsedHideRead
+            )
+        } else null
+
+        val parsedVoiceCasts = LinkedHashMap<String, Map<String, String>>()
+        dataObj.optJSONObject("voiceCasts")?.let { castsObj ->
+            val providers = castsObj.keys()
+            while (providers.hasNext()) {
+                val provider = providers.next()
+                val providerObj = castsObj.optJSONObject(provider) ?: continue
+                val map = LinkedHashMap<String, String>()
+                val keys = providerObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    if (!providerObj.isNull(key)) {
+                        map[key] = providerObj.optString(key, "")
+                    }
+                }
+                if (map.isNotEmpty()) {
+                    parsedVoiceCasts[provider] = map
+                }
+            }
         }
 
         val parsedShelves = mutableListOf<ShelfEntity>()
@@ -307,7 +436,14 @@ object BackupRestoreManager {
             }
         }
 
-        return BackupData(novelsList, parsedSettings, parsedShelves, parsedMemberships)
+        return BackupData(
+            novels = novelsList,
+            settings = parsedSettings,
+            shelves = parsedShelves,
+            shelfMemberships = parsedMemberships,
+            appSettings = parsedAppSettings,
+            voiceCasts = parsedVoiceCasts
+        )
     }
 
     // ====================================================================================
@@ -333,13 +469,17 @@ object BackupRestoreManager {
         readCover: (String) -> ByteArray?,
         loadAnnotations: suspend (String) -> List<NovelAnnotationEntity> = { emptyList() },
         shelves: List<ShelfEntity> = emptyList(),
-        shelfMemberships: List<NovelShelfCrossRef> = emptyList()
+        shelfMemberships: List<NovelShelfCrossRef> = emptyList(),
+        appAppearance: AppAppearance? = null,
+        libraryGridColumns: Int? = null,
+        hideReadChapters: Boolean? = null,
+        voiceCasts: Map<String, Map<String, String>>? = null
     ) {
         val writer = JsonWriter(OutputStreamWriter(out, Charsets.UTF_8).buffered())
         writer.beginObject()
         writer.name("app").value("MTLVault")
         writer.name("version").value(1)
-        writer.name("exportedAt").value(SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date()))
+        writer.name("exportedAt").value(formatUtcTimestamp())
         writer.name("data").beginObject()
         writer.name("novels").beginArray()
         for (novel in novels) {
@@ -407,6 +547,7 @@ object BackupRestoreManager {
             writer.endObject()
         }
         writer.endArray()
+        // Non-secret API settings included; API keys are NEVER written to backups
         writer.name("settings").beginObject()
         writer.name("theme").value(settings.theme)
         writer.name("fontSize").value(settings.fontSize)
@@ -417,12 +558,46 @@ object BackupRestoreManager {
         writer.name("ttsPitch").value(settings.ttsPitch.toDouble())
         writer.name("ttsVoice").value(settings.ttsVoice)
         writer.name("ttsEngine").value(settings.ttsEngine)
+        writer.name("apiType").value(settings.effectiveApiType)
+        writer.name("apiUrl").value(settings.apiUrl)
+        writer.name("openaiModel").value(settings.openaiModel)
+        writer.name("openaiVoice").value(settings.openaiVoice)
+        writer.name("geminiModel").value(settings.geminiModel)
+        writer.name("geminiVoice").value(settings.geminiVoice)
         writer.name("edgeVoice").value(settings.edgeVoice)
         writer.name("edgeWifiOnly").value(settings.edgeWifiOnly)
         writer.name("continueReading").value(settings.continueReading)
         writer.name("replacementsEnabled").value(settings.replacementsEnabled)
         writer.name("splitLongParagraphs").value(settings.splitLongParagraphs)
         writer.endObject()
+        if (appAppearance != null) {
+            writer.name("appAppearance").beginObject()
+            writer.name("themeMode").value(appAppearance.themeMode.key)
+            writer.name("mattePalette").value(appAppearance.mattePalette.key)
+            writer.name("fontPreset").value(appAppearance.fontPreset.key)
+            writer.name("dynamicColor").value(appAppearance.dynamicColor)
+            writer.endObject()
+        }
+        if (libraryGridColumns != null) {
+            writer.name("libraryGridColumns").value(libraryGridColumns)
+        }
+        if (hideReadChapters != null) {
+            writer.name("hideReadChapters").value(hideReadChapters)
+        }
+        if (!voiceCasts.isNullOrEmpty()) {
+            val nonEmptyProviders = voiceCasts.filterValues { it.isNotEmpty() }
+            if (nonEmptyProviders.isNotEmpty()) {
+                writer.name("voiceCasts").beginObject()
+                for ((provider, entries) in nonEmptyProviders) {
+                    writer.name(provider).beginObject()
+                    for ((k, v) in entries) {
+                        writer.name(k).value(v)
+                    }
+                    writer.endObject()
+                }
+                writer.endObject()
+            }
+        }
         if (shelves.isNotEmpty()) {
             writer.name("shelves").beginArray()
             for (shelf in shelves) {
@@ -461,6 +636,9 @@ object BackupRestoreManager {
         input: InputStream,
         saveCover: (novelId: String, bytes: ByteArray) -> String?,
         onShelves: suspend (List<ShelfEntity>, List<NovelShelfCrossRef>) -> Unit = { _, _ -> },
+        onSettingsMetadata: ((hasTtsEngine: Boolean) -> Unit)? = null,
+        onAppSettings: (suspend (AppAppearance?, Int?, Boolean?) -> Unit)? = null,
+        onVoiceCasts: ((Map<String, Map<String, String>>) -> Unit)? = null,
         onNovel: suspend (NovelWithChaptersBackup) -> Unit
     ): ReaderSettings? {
         val reader = JsonReader(InputStreamReader(input, Charsets.UTF_8).buffered())
@@ -469,24 +647,37 @@ object BackupRestoreManager {
         val seenNovelIds = HashSet<String>()
         val parsedShelves = mutableListOf<ShelfEntity>()
         val parsedMemberships = mutableListOf<NovelShelfCrossRef>()
+        var parsedAppearance: AppAppearance? = null
+        var parsedGridColumns: Int? = null
+        var parsedHideReadChapters: Boolean? = null
+        val parsedVoiceCasts = LinkedHashMap<String, Map<String, String>>()
         try {
             if (reader.peek() != JsonToken.BEGIN_OBJECT) throw notABackup()
+            suspend fun readNovelsArray() {
+                if (reader.peek() != JsonToken.BEGIN_ARRAY) throw notABackup()
+                sawNovels = true
+                reader.beginArray()
+                var index = 0
+                while (reader.hasNext()) {
+                    if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                        throw IllegalArgumentException("Invalid backup format: novel entry must be an object.")
+                    }
+                    val item = readNovel(reader, index++, saveCover)
+                    seenNovelIds.add(item.novel.id)
+                    onNovel(item)
+                }
+                reader.endArray()
+            }
             suspend fun readData() {
                 reader.beginObject()
                 while (reader.hasNext()) {
                     when (reader.nextName()) {
-                        "novels" -> {
-                            sawNovels = true
-                            reader.beginArray()
-                            var index = 0
-                            while (reader.hasNext()) {
-                                val item = readNovel(reader, index++, saveCover)
-                                seenNovelIds.add(item.novel.id)
-                                onNovel(item)
-                            }
-                            reader.endArray()
-                        }
-                        "settings" -> settings = readSettings(reader)
+                        "novels" -> readNovelsArray()
+                        "settings" -> settings = readSettings(reader, onSettingsMetadata)
+                        "appAppearance" -> parsedAppearance = readAppAppearance(reader)
+                        "libraryGridColumns" -> parsedGridColumns = readNullableInt(reader)
+                        "hideReadChapters" -> parsedHideReadChapters = readNullableBoolean(reader)
+                        "voiceCasts" -> readVoiceCastsObject(reader, parsedVoiceCasts)
                         "shelves" -> readShelvesArray(reader, parsedShelves)
                         "shelfMemberships" -> readShelfMembershipsArray(reader, parsedMemberships)
                         else -> reader.skipValue()
@@ -501,18 +692,12 @@ object BackupRestoreManager {
                         if (reader.peek() != JsonToken.BEGIN_OBJECT) throw notABackup()
                         readData()
                     }
-                    "novels" -> {
-                        sawNovels = true
-                        reader.beginArray()
-                        var index = 0
-                        while (reader.hasNext()) {
-                            val item = readNovel(reader, index++, saveCover)
-                            seenNovelIds.add(item.novel.id)
-                            onNovel(item)
-                        }
-                        reader.endArray()
-                    }
-                    "settings" -> settings = readSettings(reader)
+                    "novels" -> readNovelsArray()
+                    "settings" -> settings = readSettings(reader, onSettingsMetadata)
+                    "appAppearance" -> parsedAppearance = readAppAppearance(reader)
+                    "libraryGridColumns" -> parsedGridColumns = readNullableInt(reader)
+                    "hideReadChapters" -> parsedHideReadChapters = readNullableBoolean(reader)
+                    "voiceCasts" -> readVoiceCastsObject(reader, parsedVoiceCasts)
                     "shelves" -> readShelvesArray(reader, parsedShelves)
                     "shelfMemberships" -> readShelfMembershipsArray(reader, parsedMemberships)
                     else -> reader.skipValue()
@@ -534,7 +719,88 @@ object BackupRestoreManager {
             }
             onShelves(parsedShelves, validMemberships)
         }
+        if (parsedAppearance != null || parsedGridColumns != null || parsedHideReadChapters != null) {
+            onAppSettings?.invoke(parsedAppearance, parsedGridColumns, parsedHideReadChapters)
+        }
+        if (parsedVoiceCasts.isNotEmpty()) {
+            onVoiceCasts?.invoke(parsedVoiceCasts)
+        }
         return settings
+    }
+
+    private fun readAppAppearance(reader: JsonReader): AppAppearance? {
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return null
+        }
+        var themeMode = AppThemeMode.SYSTEM
+        var mattePalette = MattePalette.CHARCOAL
+        var fontPreset = AppFontPreset.EDITORIAL
+        var dynamicColor = false
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "themeMode" -> themeMode = AppThemeMode.fromKey(reader.stringOrNull())
+                "mattePalette" -> mattePalette = MattePalette.fromKey(reader.stringOrNull())
+                "fontPreset" -> fontPreset = AppFontPreset.fromKey(reader.stringOrNull())
+                "dynamicColor" -> dynamicColor = reader.boolOr(false)
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        return AppAppearance(
+            themeMode = themeMode,
+            mattePalette = mattePalette,
+            fontPreset = fontPreset,
+            dynamicColor = dynamicColor
+        )
+    }
+
+    private fun readNullableInt(reader: JsonReader): Int? = when (reader.peek()) {
+        JsonToken.NULL -> { reader.nextNull(); null }
+        JsonToken.NUMBER, JsonToken.STRING -> {
+            val raw = reader.nextString()
+            raw.toLongOrNull()?.toInt() ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toInt()
+        }
+        else -> { reader.skipValue(); null }
+    }
+
+    private fun readNullableBoolean(reader: JsonReader): Boolean? = when (reader.peek()) {
+        JsonToken.NULL -> { reader.nextNull(); null }
+        JsonToken.BOOLEAN -> reader.nextBoolean()
+        else -> { reader.skipValue(); null }
+    }
+
+    private fun readVoiceCastsObject(
+        reader: JsonReader,
+        out: MutableMap<String, Map<String, String>>
+    ) {
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return
+        }
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val provider = reader.nextName()
+            if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                reader.skipValue()
+                continue
+            }
+            val map = LinkedHashMap<String, String>()
+            reader.beginObject()
+            while (reader.hasNext()) {
+                val key = reader.nextName()
+                val value = reader.stringOrNull()
+                if (value != null) {
+                    map[key] = value
+                }
+            }
+            reader.endObject()
+            if (map.isNotEmpty()) {
+                out[provider] = map
+            }
+        }
+        reader.endObject()
     }
 
     private fun readShelvesArray(reader: JsonReader, out: MutableList<ShelfEntity>) {
@@ -619,7 +885,12 @@ object BackupRestoreManager {
     }
 
     private fun JsonReader.longOr(default: Long): Long = when (peek()) {
-        JsonToken.NUMBER, JsonToken.STRING -> try { nextString().toDouble().toLong() } catch (e: NumberFormatException) { default }
+        JsonToken.NUMBER, JsonToken.STRING -> {
+            val raw = nextString()
+            raw.toLongOrNull()
+                ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() }?.toLong()
+                ?: default
+        }
         JsonToken.NULL -> { nextNull(); default }
         else -> { skipValue(); default }
     }
@@ -631,7 +902,9 @@ object BackupRestoreManager {
     }
 
     private fun JsonReader.doubleOr(default: Double): Double = when (peek()) {
-        JsonToken.NUMBER, JsonToken.STRING -> try { nextString().toDouble() } catch (e: NumberFormatException) { default }
+        JsonToken.NUMBER, JsonToken.STRING -> {
+            nextString().toDoubleOrNull()?.takeIf { it.isFinite() } ?: default
+        }
         JsonToken.NULL -> { nextNull(); default }
         else -> { skipValue(); default }
     }
@@ -685,9 +958,15 @@ object BackupRestoreManager {
                     } else reader.skipValue()
                 }
                 "chapters" -> {
+                    if (reader.peek() != JsonToken.BEGIN_ARRAY) {
+                        throw IllegalArgumentException("Invalid backup format: \"chapters\" must be a list.")
+                    }
                     reader.beginArray()
                     var j = 0
                     while (reader.hasNext()) {
+                        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+                            throw IllegalArgumentException("Invalid backup format: chapter entry must be an object.")
+                        }
                         rawChapters.add(readChapter(reader, j++))
                     }
                     reader.endArray()
@@ -707,7 +986,7 @@ object BackupRestoreManager {
         }
         reader.endObject()
 
-        val novelId = id ?: "n_${System.currentTimeMillis()}_$index"
+        val novelId = id?.takeIf { it.isNotBlank() } ?: fallbackNovelId()
         var coverUri = cover?.takeIf { it.isNotBlank() }
         val rawCoverData = coverData
         if (!rawCoverData.isNullOrBlank() && rawCoverData.length <= MAX_COVER_BASE64_CHARS) {
@@ -737,9 +1016,14 @@ object BackupRestoreManager {
         )
         val progressMap = progress
         val chapters = rawChapters.map { ch ->
+            val scrollPos = if (progressMap != null && progressMap.containsKey(ch.id)) {
+                progressMap[ch.id] ?: ch.scrollPosition
+            } else {
+                ch.scrollPosition
+            }
             ch.copy(
                 novelId = novelId,
-                scrollPosition = if (progressMap != null) (progressMap[ch.id] ?: 0) else ch.scrollPosition
+                scrollPosition = scrollPos
             )
         }
         val validChapterIds = chapters.mapTo(HashSet()) { it.id }
@@ -786,7 +1070,7 @@ object BackupRestoreManager {
         reader.endObject()
         if (chapterId.isBlank()) return null
         return NovelAnnotationEntity(
-            id = id?.takeIf { it.isNotBlank() } ?: "ann_${System.currentTimeMillis()}_$index",
+            id = id?.takeIf { it.isNotBlank() } ?: fallbackAnnotationId(),
             novelId = "",
             chapterId = chapterId,
             paragraphIndex = paragraphIndex.coerceAtLeast(0),
@@ -830,7 +1114,7 @@ object BackupRestoreManager {
         }
         reader.endObject()
         return ChapterEntity(
-            id = id ?: "c_${System.currentTimeMillis()}_$j",
+            id = id?.takeIf { it.isNotBlank() } ?: fallbackChapterId(),
             novelId = "",
             orderIndex = j,
             title = title,
@@ -845,11 +1129,18 @@ object BackupRestoreManager {
         )
     }
 
-    private fun readSettings(reader: JsonReader): ReaderSettings? {
+    private fun readSettings(
+        reader: JsonReader,
+        onSettingsMetadata: ((hasTtsEngine: Boolean) -> Unit)? = null
+    ): ReaderSettings? {
         if (reader.peek() != JsonToken.BEGIN_OBJECT) { reader.skipValue(); return null }
         var theme = "light"; var fontSize = 18; var lineHeight = 1.75; var fontFamily = "serif"
         var maxWidth = 720; var ttsRate = 1.0; var ttsPitch = 1.0; var ttsVoice = ""
-        var ttsEngine = ""; var edgeVoice = ""; var edgeWifiOnly = false
+        var ttsEngine = ""; var hasTtsEngine = false
+        var apiType = ""; var apiUrl = ""
+        var openaiModel = ""; var openaiVoice = ""
+        var geminiModel = ""; var geminiVoice = ""
+        var edgeVoice = ""; var edgeWifiOnly = false
         var continueReading = true; var replacementsEnabled = true; var split = "medium"
         reader.beginObject()
         while (reader.hasNext()) {
@@ -862,7 +1153,16 @@ object BackupRestoreManager {
                 "ttsRate" -> ttsRate = reader.doubleOr(ttsRate)
                 "ttsPitch" -> ttsPitch = reader.doubleOr(ttsPitch)
                 "ttsVoice" -> ttsVoice = reader.stringOrNull() ?: ""
-                "ttsEngine" -> ttsEngine = reader.stringOrNull() ?: ""
+                "ttsEngine" -> {
+                    hasTtsEngine = true
+                    ttsEngine = reader.stringOrNull() ?: ""
+                }
+                "apiType" -> apiType = reader.stringOrNull() ?: ""
+                "apiUrl" -> apiUrl = reader.stringOrNull() ?: ""
+                "openaiModel" -> openaiModel = reader.stringOrNull() ?: ""
+                "openaiVoice" -> openaiVoice = reader.stringOrNull() ?: ""
+                "geminiModel" -> geminiModel = reader.stringOrNull() ?: ""
+                "geminiVoice" -> geminiVoice = reader.stringOrNull() ?: ""
                 "edgeVoice" -> edgeVoice = reader.stringOrNull() ?: ""
                 "edgeWifiOnly" -> edgeWifiOnly = reader.boolOr(false)
                 "continueReading" -> continueReading = reader.boolOr(true)
@@ -872,6 +1172,13 @@ object BackupRestoreManager {
             }
         }
         reader.endObject()
+        onSettingsMetadata?.invoke(hasTtsEngine)
+        val effectiveType = when {
+            apiType == "gemini" -> "gemini"
+            apiType == "openai" -> "openai"
+            ttsEngine == "gemini" -> "gemini"
+            else -> "openai"
+        }
         return ReaderSettings(
             theme = theme,
             fontSize = fontSize,
@@ -882,6 +1189,12 @@ object BackupRestoreManager {
             ttsPitch = ttsPitch.toFloat(),
             ttsVoice = ttsVoice,
             ttsEngine = ttsEngine,
+            apiType = effectiveType,
+            apiUrl = apiUrl,
+            openaiModel = openaiModel,
+            openaiVoice = openaiVoice,
+            geminiModel = geminiModel,
+            geminiVoice = geminiVoice,
             edgeVoice = edgeVoice,
             edgeWifiOnly = edgeWifiOnly,
             continueReading = continueReading,

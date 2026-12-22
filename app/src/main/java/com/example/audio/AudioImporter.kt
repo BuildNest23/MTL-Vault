@@ -7,6 +7,8 @@ import com.example.data.database.entities.AudioBookEntity
 import com.example.data.database.entities.AudioChapterEntity
 import com.example.data.database.entities.AudioFileEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -73,17 +75,19 @@ class AudioImporter(context: Context) {
 
     /** Looks through a folder (including subfolders) and prepares a draft. */
     suspend fun scanFolder(treeUri: Uri): ImportDraft = withContext(Dispatchers.IO) {
-        keepPermission(treeUri)
+        currentCoroutineContext().ensureActive()
         val scan = scanner.scan(treeUri)
 
-        val read = scan.audio.map { entry ->
-            readDraft(entry.uri, entry.relativePath, entry.name, entry.mimeType, entry.sizeBytes)
+        val read = ArrayList<Pair<DraftFile, AudioTags>>(scan.audio.size)
+        for (entry in scan.audio) {
+            currentCoroutineContext().ensureActive()
+            read.add(readDraft(entry.uri, entry.relativePath, entry.name, entry.mimeType, entry.sizeBytes))
         }
         val files = read.map { it.first }
         val firstTags = read.firstOrNull()?.second
 
         val cueText = pickCueText(scan.audio, scan.cues)
-        draftFrom(
+        val draft = draftFrom(
             files = files,
             firstTags = firstTags,
             folderName = scan.folderName,
@@ -93,19 +97,25 @@ class AudioImporter(context: Context) {
             skippedNames = scan.unsupported.map { it.name },
             truncated = scan.truncated
         )
+        currentCoroutineContext().ensureActive()
+        if (draft.files.isNotEmpty()) {
+            keepPermission(treeUri)
+        }
+        draft
     }
 
     /** Prepares a draft from files picked one by one. A picked .cue sheet is used if there is exactly one audio file. */
     suspend fun scanFiles(uris: List<Uri>): ImportDraft = withContext(Dispatchers.IO) {
+        val uniqueUris = uris.distinct()
         val audio = ArrayList<Pair<DraftFile, AudioTags>>()
         val cueUris = ArrayList<Uri>()
         val skipped = ArrayList<String>()
 
-        for (uri in uris) {
+        for (uri in uniqueUris) {
+            currentCoroutineContext().ensureActive()
             val info = reader.queryInfo(uri)
             when (AudioImportRules.classify(info.name, info.mimeType)) {
                 FileKind.AUDIO -> {
-                    keepPermission(uri)
                     audio.add(readDraft(uri, info.name, info.name, info.mimeType, info.sizeBytes))
                 }
                 FileKind.CUE -> cueUris.add(uri)
@@ -117,7 +127,7 @@ class AudioImporter(context: Context) {
         val ordered = audio.sortedWith { a, b -> AudioImportRules.naturalCompare(a.first.path, b.first.path) }
         val cueText = if (ordered.size == 1 && cueUris.size == 1) reader.readText(cueUris[0]) else null
 
-        draftFrom(
+        val draft = draftFrom(
             files = ordered.map { it.first },
             firstTags = ordered.firstOrNull()?.second,
             folderName = null,
@@ -127,6 +137,30 @@ class AudioImporter(context: Context) {
             skippedNames = skipped,
             truncated = false
         )
+        currentCoroutineContext().ensureActive()
+        for (file in draft.files) {
+            keepPermission(Uri.parse(file.uri))
+        }
+        draft
+    }
+
+    /** Counts embedded (or .cue) chapters for a single draft file. Returns 0 when fewer than 2 are found. */
+    suspend fun countEmbeddedChapters(file: DraftFile, cueText: String? = null): Int = withContext(Dispatchers.IO) {
+        countEmbeddedChaptersSync(file, cueText)
+    }
+
+    private fun countEmbeddedChaptersSync(file: DraftFile, cueText: String?): Int {
+        var embeddedCount = 0
+        val source = reader.openSource(Uri.parse(file.uri))
+        try {
+            if (source != null) embeddedCount = ChapterExtractor.readEmbedded(source, file.durationMs).size
+        } finally {
+            source?.close()
+        }
+        if (embeddedCount < 2 && !cueText.isNullOrBlank()) {
+            embeddedCount = ChapterExtractor.parseCue(cueText, file.durationMs).size
+        }
+        return if (embeddedCount < 2) 0 else embeddedCount
     }
 
     private fun readDraft(
@@ -162,21 +196,7 @@ class AudioImporter(context: Context) {
         val title = firstTags?.album?.takeIf { it.isNotBlank() }
             ?: AudioImportRules.guessBookTitle(folderName, files.map { it.name })
 
-        var embeddedCount = 0
-        if (files.size == 1) {
-            val only = files[0]
-            val source = reader.openSource(Uri.parse(only.uri))
-            try {
-                if (source != null) embeddedCount = ChapterExtractor.readEmbedded(source, only.durationMs).size
-            } finally {
-                source?.close()
-            }
-            if (embeddedCount < 2 && !cueText.isNullOrBlank()) {
-                embeddedCount = ChapterExtractor.parseCue(cueText, only.durationMs).size
-            }
-            if (embeddedCount < 2) embeddedCount = 0
-        }
-
+        val embeddedCount = if (files.size == 1) countEmbeddedChaptersSync(files[0], cueText) else 0
         val author = if (firstTags != null) firstTags.albumArtist.ifBlank { firstTags.artist } else ""
 
         return ImportDraft(
@@ -246,6 +266,7 @@ class AudioImporter(context: Context) {
                     draft.files.map { it.tagTitle }
                 )
                 draft.files.mapIndexed { index, f ->
+                    currentCoroutineContext().ensureActive()
                     var embedded: List<RawChapter> = emptyList()
                     if (options.useEmbeddedChapters) {
                         val source = reader.openSource(Uri.parse(f.uri))
@@ -319,9 +340,12 @@ class AudioImporter(context: Context) {
         }
     }
 
-    /** Releases the saved permission for a folder, or for each file when no folder was used. */
+    /** Releases saved permissions for the folder (if any) and any individually persisted file URIs. */
     fun releasePermissions(sourceTreeUri: String?, fileUris: List<String>) {
-        val targets = if (sourceTreeUri != null) listOf(sourceTreeUri) else fileUris
+        val targets = buildList {
+            if (sourceTreeUri != null) add(sourceTreeUri)
+            addAll(fileUris)
+        }.distinct()
         for (address in targets) {
             try {
                 resolver.releasePersistableUriPermission(Uri.parse(address), Intent.FLAG_GRANT_READ_URI_PERMISSION)

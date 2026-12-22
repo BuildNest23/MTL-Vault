@@ -97,7 +97,7 @@ public final class EdgeDrm {
                     "EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US).parse(rfc1123Date);
             if (parsed == null) return false;
             double server = parsed.getTime() / 1000.0;
-            clockSkewSeconds += server - currentUnixTimestamp();
+            clockSkewSeconds = server - System.currentTimeMillis() / 1000.0;
             return true;
         } catch (Exception e) {
             return false;

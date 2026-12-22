@@ -132,6 +132,7 @@ fun LibraryScreen(
     val shelfMemberships by viewModel.shelfMemberships.collectAsStateWithLifecycle()
     val gridColumns by viewModel.gridColumns.collectAsStateWithLifecycle()
     val pendingImportText by viewModel.pendingImportText.collectAsStateWithLifecycle()
+    val pendingImportWordCount by viewModel.pendingImportWordCount.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchInsideChapters by viewModel.searchInsideChapters.collectAsStateWithLifecycle()
     val chapterSearchResults by viewModel.chapterSearchResults.collectAsStateWithLifecycle()
@@ -411,7 +412,7 @@ fun LibraryScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             }
 
-            if (isSearchOpen && searchInsideChapters) {
+            if (isSearchOpen && searchInsideChapters && novels.isNotEmpty()) {
                 NovelSearchResultsList(
                     query = searchQuery,
                     results = chapterSearchResults,

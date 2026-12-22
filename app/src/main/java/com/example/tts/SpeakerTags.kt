@@ -180,5 +180,35 @@ class VoiceCastStore(context: android.content.Context, prefsName: String = PREFS
                 VoiceCastStore(context, name).clearAll()
             }
         }
+
+        fun exportAllProviders(context: android.content.Context): Map<String, Map<String, String>> {
+            val result = linkedMapOf<String, Map<String, String>>()
+            listOf(PREFS_PHONE, PREFS_OPENAI, PREFS_GEMINI).forEach { name ->
+                val prefs = context.applicationContext.getSharedPreferences(name, android.content.Context.MODE_PRIVATE)
+                val entries = linkedMapOf<String, String>()
+                prefs.all.forEach { (k, v) ->
+                    if (k.startsWith("cast_") && v is String && v.isNotBlank()) {
+                        entries[k] = v
+                    }
+                }
+                if (entries.isNotEmpty()) result[name] = entries
+            }
+            return result
+        }
+
+        fun restoreAllProviders(context: android.content.Context, data: Map<String, Map<String, String>>) {
+            clearAllProviders(context)
+            val allowed = setOf(PREFS_PHONE, PREFS_OPENAI, PREFS_GEMINI)
+            data.forEach { (name, entries) ->
+                if (name in allowed) {
+                    val prefs = context.applicationContext.getSharedPreferences(name, android.content.Context.MODE_PRIVATE)
+                    val editor = prefs.edit()
+                    entries.forEach { (k, v) ->
+                        if (k.startsWith("cast_")) editor.putString(k, v)
+                    }
+                    editor.apply()
+                }
+            }
+        }
     }
 }

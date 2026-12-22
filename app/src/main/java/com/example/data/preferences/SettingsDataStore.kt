@@ -2,6 +2,8 @@ package com.example.data.preferences
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -18,10 +20,14 @@ import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.MattePalette
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.io.IOException
 
-val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "mtl_vault_settings")
+val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "mtl_vault_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 class SettingsDataStore(private val context: Context) {
 
@@ -131,6 +137,7 @@ class SettingsDataStore(private val context: Context) {
                 splitLongParagraphs = preferences[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] ?: "medium"
             )
         }
+        .distinctUntilChanged()
 
     val hideReadChaptersFlow: Flow<Boolean> = context.dataStore.data
         .catch { exception ->
@@ -143,6 +150,7 @@ class SettingsDataStore(private val context: Context) {
         .map { preferences ->
             preferences[PreferencesKeys.HIDE_READ_CHAPTERS] ?: false
         }
+        .distinctUntilChanged()
 
     val dynamicColorFlow: Flow<Boolean> = context.dataStore.data
         .catch { exception ->
@@ -155,6 +163,7 @@ class SettingsDataStore(private val context: Context) {
         .map { preferences ->
             preferences[PreferencesKeys.DYNAMIC_COLOR] ?: false
         }
+        .distinctUntilChanged()
 
     val libraryGridColumnsFlow: Flow<Int> = context.dataStore.data
         .catch { exception ->
@@ -167,6 +176,7 @@ class SettingsDataStore(private val context: Context) {
         .map { preferences ->
             (preferences[PreferencesKeys.LIBRARY_GRID_COLUMNS] ?: 2).coerceIn(2, 3)
         }
+        .distinctUntilChanged()
 
     val appAppearanceFlow: Flow<AppAppearance> = context.dataStore.data
         .catch { exception ->
@@ -184,6 +194,7 @@ class SettingsDataStore(private val context: Context) {
                 dynamicColor = preferences[PreferencesKeys.DYNAMIC_COLOR] ?: false
             )
         }
+        .distinctUntilChanged()
 
     suspend fun updateDynamicColor(enabled: Boolean) {
         context.dataStore.edit { it[PreferencesKeys.DYNAMIC_COLOR] = enabled }
@@ -218,19 +229,64 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun updateFontSize(size: Int) {
-        context.dataStore.edit { it[PreferencesKeys.FONT_SIZE] = size }
+        context.dataStore.edit { it[PreferencesKeys.FONT_SIZE] = size.coerceIn(10, 48) }
+    }
+
+    suspend fun updateLineHeight(lineHeight: Float) {
+        val safe = if (lineHeight.isFinite()) lineHeight.coerceIn(1.0f, 3.0f) else 1.75f
+        context.dataStore.edit { it[PreferencesKeys.LINE_HEIGHT] = safe }
     }
 
     suspend fun updateFontFamily(fontFamily: String) {
         context.dataStore.edit { it[PreferencesKeys.FONT_FAMILY] = fontFamily }
     }
 
+    suspend fun updateMaxWidth(maxWidth: Int) {
+        context.dataStore.edit { it[PreferencesKeys.MAX_WIDTH] = maxWidth.coerceIn(400, 1600) }
+    }
+
+    suspend fun updateSplitLongParagraphs(enabled: Boolean) {
+        context.dataStore.edit {
+            it[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] = if (enabled) "medium" else "off"
+        }
+    }
+
+    suspend fun updateSplitLongParagraphs(mode: String) {
+        val normalized = mode.trim().lowercase().let {
+            if (it in setOf("off", "short", "medium", "long")) it else "medium"
+        }
+        context.dataStore.edit {
+            it[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] = normalized
+        }
+    }
+
+    suspend fun restoreAppAppearance(
+        appearance: AppAppearance,
+        libraryGridColumns: Int?,
+        hideReadChapters: Boolean?
+    ) {
+        context.dataStore.edit { prefs ->
+            prefs[PreferencesKeys.APP_THEME_MODE] = appearance.themeMode.key
+            prefs[PreferencesKeys.APP_MATTE_PALETTE] = appearance.mattePalette.key
+            prefs[PreferencesKeys.APP_FONT_PRESET] = appearance.fontPreset.key
+            prefs[PreferencesKeys.DYNAMIC_COLOR] = appearance.dynamicColor
+            if (libraryGridColumns != null) {
+                prefs[PreferencesKeys.LIBRARY_GRID_COLUMNS] = libraryGridColumns.coerceIn(2, 3)
+            }
+            if (hideReadChapters != null) {
+                prefs[PreferencesKeys.HIDE_READ_CHAPTERS] = hideReadChapters
+            }
+        }
+    }
+
     suspend fun updateTtsRate(rate: Float) {
-        context.dataStore.edit { it[PreferencesKeys.TTS_RATE] = rate }
+        val safe = if (rate.isFinite()) rate.coerceIn(0.25f, 4.0f) else 1.0f
+        context.dataStore.edit { it[PreferencesKeys.TTS_RATE] = safe }
     }
 
     suspend fun updateTtsPitch(pitch: Float) {
-        context.dataStore.edit { it[PreferencesKeys.TTS_PITCH] = pitch }
+        val safe = if (pitch.isFinite()) pitch.coerceIn(0.25f, 2.5f) else 1.0f
+        context.dataStore.edit { it[PreferencesKeys.TTS_PITCH] = safe }
     }
 
     suspend fun updateTtsVoice(voice: String) {
@@ -240,6 +296,7 @@ class SettingsDataStore(private val context: Context) {
     suspend fun updateTtsEngine(engine: String) {
         context.dataStore.edit { prefs ->
             if (engine == "gemini") {
+                migrateLegacyApiKeys(prefs)
                 prefs[PreferencesKeys.TTS_ENGINE] = "api"
                 prefs[PreferencesKeys.API_TYPE] = "gemini"
             } else {
@@ -263,6 +320,7 @@ class SettingsDataStore(private val context: Context) {
     suspend fun updateApiType(type: String) {
         val normalized = if (type == "gemini") "gemini" else "openai"
         context.dataStore.edit { prefs ->
+            migrateLegacyApiKeys(prefs)
             prefs[PreferencesKeys.API_TYPE] = normalized
             if (prefs[PreferencesKeys.TTS_ENGINE] == "gemini") {
                 prefs[PreferencesKeys.TTS_ENGINE] = "api"
@@ -339,6 +397,50 @@ class SettingsDataStore(private val context: Context) {
         return stored == "gemini" || (stored == null && prefs[PreferencesKeys.TTS_ENGINE] == "gemini")
     }
 
+    /**
+     * Moves any legacy shared API_KEY/API_MODEL/API_VOICE entries into the previously active
+     * provider's dedicated keys and deletes the legacy entries so switching providers can never
+     * leak one provider's key or settings to another.
+     */
+    private fun migrateLegacyApiKeys(prefs: MutablePreferences) {
+        val hasLegacy = prefs.contains(PreferencesKeys.API_KEY) ||
+            prefs.contains(PreferencesKeys.API_MODEL) ||
+            prefs.contains(PreferencesKeys.API_VOICE)
+        if (!hasLegacy) return
+
+        val previouslyGemini = isGeminiSelected(prefs)
+        val legacyKey = prefs[PreferencesKeys.API_KEY]
+        val legacyModel = prefs[PreferencesKeys.API_MODEL]
+        val legacyVoice = prefs[PreferencesKeys.API_VOICE]
+
+        if (previouslyGemini) {
+            if (legacyKey != null && !prefs.contains(PreferencesKeys.GEMINI_API_KEY)) {
+                prefs[PreferencesKeys.GEMINI_API_KEY] = legacyKey
+            }
+            if (legacyModel != null && !prefs.contains(PreferencesKeys.GEMINI_API_MODEL)) {
+                prefs[PreferencesKeys.GEMINI_API_MODEL] =
+                    if (legacyModel.isBlank()) "" else GeminiVoices.normalizeModel(legacyModel)
+            }
+            if (legacyVoice != null && !prefs.contains(PreferencesKeys.GEMINI_API_VOICE)) {
+                prefs[PreferencesKeys.GEMINI_API_VOICE] = legacyVoice
+            }
+        } else {
+            if (legacyKey != null && !prefs.contains(PreferencesKeys.OPENAI_API_KEY)) {
+                prefs[PreferencesKeys.OPENAI_API_KEY] = legacyKey
+            }
+            if (legacyModel != null && !prefs.contains(PreferencesKeys.OPENAI_API_MODEL)) {
+                prefs[PreferencesKeys.OPENAI_API_MODEL] = legacyModel
+            }
+            if (legacyVoice != null && !prefs.contains(PreferencesKeys.OPENAI_API_VOICE)) {
+                prefs[PreferencesKeys.OPENAI_API_VOICE] = legacyVoice
+            }
+        }
+
+        prefs.remove(PreferencesKeys.API_KEY)
+        prefs.remove(PreferencesKeys.API_MODEL)
+        prefs.remove(PreferencesKeys.API_VOICE)
+    }
+
     suspend fun updateEdgeWifiOnly(enabled: Boolean) {
         context.dataStore.edit { it[PreferencesKeys.EDGE_WIFI_ONLY] = enabled }
     }
@@ -361,18 +463,35 @@ class SettingsDataStore(private val context: Context) {
     }
 
     suspend fun saveAllSettings(settings: ReaderSettings) {
+        val safeFontSize = settings.fontSize.coerceIn(10, 48)
+        val safeLineHeight = if (settings.lineHeight.isFinite()) settings.lineHeight.coerceIn(1.0f, 3.0f) else 1.75f
+        val safeMaxWidth = settings.maxWidth.coerceIn(400, 1600)
+        val safeTtsRate = if (settings.ttsRate.isFinite()) settings.ttsRate.coerceIn(0.25f, 4.0f) else 1.0f
+        val safeTtsPitch = if (settings.ttsPitch.isFinite()) settings.ttsPitch.coerceIn(0.25f, 2.5f) else 1.0f
+        val normalizedEngine = if (settings.ttsEngine == "gemini") "api" else settings.ttsEngine
+        val normalizedApiType = if (settings.ttsEngine == "gemini" || settings.apiType == "gemini") "gemini" else "openai"
+        val rawGeminiModel = settings.geminiModel.trim()
+        val normalizedGeminiModel = if (rawGeminiModel.isBlank()) "" else GeminiVoices.normalizeModel(rawGeminiModel)
+
         context.dataStore.edit { prefs ->
+            migrateLegacyApiKeys(prefs)
             prefs[PreferencesKeys.THEME] = settings.theme
-            prefs[PreferencesKeys.FONT_SIZE] = settings.fontSize
-            prefs[PreferencesKeys.LINE_HEIGHT] = settings.lineHeight
+            prefs[PreferencesKeys.FONT_SIZE] = safeFontSize
+            prefs[PreferencesKeys.LINE_HEIGHT] = safeLineHeight
             prefs[PreferencesKeys.FONT_FAMILY] = settings.fontFamily
-            prefs[PreferencesKeys.MAX_WIDTH] = settings.maxWidth
-            prefs[PreferencesKeys.TTS_RATE] = settings.ttsRate
-            prefs[PreferencesKeys.TTS_PITCH] = settings.ttsPitch
+            prefs[PreferencesKeys.MAX_WIDTH] = safeMaxWidth
+            prefs[PreferencesKeys.TTS_RATE] = safeTtsRate
+            prefs[PreferencesKeys.TTS_PITCH] = safeTtsPitch
             prefs[PreferencesKeys.TTS_VOICE] = settings.ttsVoice
-            prefs[PreferencesKeys.TTS_ENGINE] = settings.ttsEngine
+            prefs[PreferencesKeys.TTS_ENGINE] = normalizedEngine
             prefs[PreferencesKeys.PHONE_ENGINE] = settings.phoneEngine
             prefs[PreferencesKeys.EDGE_VOICE] = settings.edgeVoice
+            prefs[PreferencesKeys.API_TYPE] = normalizedApiType
+            prefs[PreferencesKeys.API_URL] = settings.apiUrl.trim()
+            prefs[PreferencesKeys.OPENAI_API_MODEL] = settings.openaiModel.trim()
+            prefs[PreferencesKeys.OPENAI_API_VOICE] = settings.openaiVoice.trim()
+            prefs[PreferencesKeys.GEMINI_API_MODEL] = normalizedGeminiModel
+            prefs[PreferencesKeys.GEMINI_API_VOICE] = settings.geminiVoice.trim()
             prefs[PreferencesKeys.EDGE_WIFI_ONLY] = settings.edgeWifiOnly
             prefs[PreferencesKeys.CONTINUE_READING] = settings.continueReading
             prefs[PreferencesKeys.REPLACEMENTS_ENABLED] = settings.replacementsEnabled

@@ -1,7 +1,9 @@
 package com.example.tts.edge
 
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -17,6 +19,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -47,11 +50,13 @@ class EdgeTtsClient(
         private const val OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3"
         private const val MAX_TEXT_BYTES = 4096
         private const val MAX_RETRIES = 2
+        private const val REQUEST_TIMEOUT_MS = 30_000L
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
 
         private fun connectId(): String = UUID.randomUUID().toString().replace("-", "")
@@ -189,7 +194,15 @@ class EdgeTtsClient(
         var skewAdjusted = false
         while (true) {
             try {
-                return requestOnce(escapedText, voice, rate, pitch, volume)
+                return withTimeout(REQUEST_TIMEOUT_MS) {
+                    requestOnce(escapedText, voice, rate, pitch, volume)
+                }
+            } catch (e: TimeoutCancellationException) {
+                if (attempt >= MAX_RETRIES) {
+                    throw EdgeTtsException("Edge TTS request timed out")
+                }
+                delay(minOf(300L shl attempt, 5000L))
+                attempt++
             } catch (e: EdgeTtsException) {
                 if (e.httpCode == 403 && !skewAdjusted) {
                     // Handshake refused: usually the phone clock is off. Learn the server time and retry.
@@ -209,7 +222,7 @@ class EdgeTtsClient(
     ): ByteArray = suspendCancellableCoroutine { cont ->
         val audio = ByteArrayOutputStream()
         val done = AtomicBoolean(false)
-        var socket: WebSocket? = null
+        val socketRef = AtomicReference<WebSocket?>(null)
 
         fun complete() {
             if (done.compareAndSet(false, true)) {
@@ -222,10 +235,10 @@ class EdgeTtsClient(
             }
         }
 
-        fun fail(error: EdgeTtsException) {
+        fun fail(error: EdgeTtsException, ws: WebSocket? = null) {
             if (done.compareAndSet(false, true)) {
                 cont.resumeWithException(error)
-                socket?.cancel()
+                (ws ?: socketRef.get())?.cancel()
             }
         }
 
@@ -251,6 +264,7 @@ class EdgeTtsClient(
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                socketRef.compareAndSet(null, webSocket)
                 val configMessage = "X-Timestamp:" + timestamp() + "\r\n" +
                     "Content-Type:application/json; charset=utf-8\r\n" +
                     "Path:speech.config\r\n\r\n" +
@@ -279,12 +293,12 @@ class EdgeTtsClient(
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 if (bytes.size < 2) {
-                    fail(EdgeTtsException("Binary message is missing its header length"))
+                    fail(EdgeTtsException("Binary message is missing its header length"), webSocket)
                     return
                 }
                 val headerLength = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
                 if (headerLength + 2 > bytes.size) {
-                    fail(EdgeTtsException("Binary header is longer than the message"))
+                    fail(EdgeTtsException("Binary header is longer than the message"), webSocket)
                     return
                 }
                 val headers = bytes.substring(2, 2 + headerLength).utf8()
@@ -298,11 +312,16 @@ class EdgeTtsClient(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(code, null)
-                complete()
+                if (!done.get()) {
+                    // Only Path:turn.end marks a complete stream; unexpected closes yield truncated audio
+                    fail(EdgeTtsException("Edge WebSocket closed before turn.end (code=$code)"), webSocket)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                complete()
+                if (!done.get()) {
+                    fail(EdgeTtsException("Edge WebSocket closed unexpectedly (code=$code)"), webSocket)
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -311,15 +330,17 @@ class EdgeTtsClient(
                         t.message ?: "WebSocket failure",
                         httpCode = response?.code,
                         serverDate = response?.header("Date")
-                    )
+                    ),
+                    webSocket
                 )
             }
         }
 
-        socket = http.newWebSocket(request, listener)
+        val ws = http.newWebSocket(request, listener)
+        socketRef.set(ws)
         cont.invokeOnCancellation {
             done.set(true)
-            socket?.cancel()
+            socketRef.get()?.cancel()
         }
     }
 }

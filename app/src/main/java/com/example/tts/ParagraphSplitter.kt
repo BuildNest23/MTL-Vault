@@ -115,12 +115,14 @@ object ParagraphSplitter {
 
         while (i < len) {
             val c = trimmed[i]
-            val isTerminator = c == '.' || c == '!' || c == '?' || c == '…' || c == '\u2026'
+            val isCjkTerminator = c == '。' || c == '！' || c == '？'
+            val isTerminator = c == '.' || c == '!' || c == '?' || c == '…' ||
+                c == '۔' || c == '؟' || isCjkTerminator
 
             if (isTerminator) {
                 // If it's an ellipsis like "...", advance to the last dot/ellipsis
                 var termEnd = i
-                while (termEnd + 1 < len && (trimmed[termEnd + 1] == '.' || trimmed[termEnd + 1] == '…' || trimmed[termEnd + 1] == '\u2026')) {
+                while (termEnd + 1 < len && (trimmed[termEnd + 1] == '.' || trimmed[termEnd + 1] == '…')) {
                     termEnd++
                 }
 
@@ -130,21 +132,16 @@ object ParagraphSplitter {
                     quoteEnd++
                 }
 
-                // Sentence break must be followed by whitespace or end of string
-                val isAtBoundary = (quoteEnd + 1 >= len) || trimmed[quoteEnd + 1].isWhitespace()
+                // Sentence break must be followed by whitespace or end of string (CJK terminators don't require spaces)
+                val isAtBoundary = isCjkTerminator || (quoteEnd + 1 >= len) || trimmed[quoteEnd + 1].isWhitespace()
 
                 if (isAtBoundary) {
                     var isFalseAlarm = false
 
                     // If terminator was a single dot (not ellipsis)
                     if (c == '.' && termEnd == i) {
-                        // Check if decimal: digit before dot AND digit after dot
-                        if (i > 0 && trimmed[i - 1].isDigit() && i + 1 < len && trimmed[i + 1].isDigit()) {
-                            isFalseAlarm = true
-                        }
-
                         // Check abbreviation before dot
-                        if (!isFalseAlarm && i > 0) {
+                        if (i > 0) {
                             var wordStart = i - 1
                             while (wordStart >= start && trimmed[wordStart].isLetter()) {
                                 wordStart--

@@ -368,7 +368,7 @@ private fun ReviewStep(state: AddAudiobookUiState, viewModel: AddAudiobookViewMo
                 }
             }
         }
-        itemsIndexed(draft.files, key = { index, file -> "$index|${file.uri}" }) { index, file ->
+        itemsIndexed(draft.files, key = { _, file -> file.uri }) { index, file ->
             FileRow(
                 index = index,
                 file = file,

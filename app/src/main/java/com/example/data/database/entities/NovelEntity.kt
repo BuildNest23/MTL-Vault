@@ -1,9 +1,13 @@
 package com.example.data.database.entities
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "novels")
+@Entity(
+    tableName = "novels",
+    indices = [Index(value = ["updatedAt"])]
+)
 data class NovelEntity(
     @PrimaryKey
     val id: String,

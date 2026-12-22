@@ -34,6 +34,9 @@ jobs:
       - name: Restore release keystore
         run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > my-upload-key.jks
 
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
       - name: Build signed release APK
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}

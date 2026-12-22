@@ -103,6 +103,7 @@ fun NovelDetailScreen(
 ) {
     val context = LocalContext.current
     val novel by viewModel.novel.collectAsStateWithLifecycle()
+    val novelLoaded by viewModel.novelLoaded.collectAsStateWithLifecycle()
     val chapters by viewModel.chapters.collectAsStateWithLifecycle()
     val annotations by viewModel.annotations.collectAsStateWithLifecycle()
     val shelves by viewModel.shelves.collectAsStateWithLifecycle()
@@ -115,6 +116,7 @@ fun NovelDetailScreen(
     val isSelectionMode by viewModel.isSelectionMode.collectAsStateWithLifecycle()
     val selectedChapterIds by viewModel.selectedChapterIds.collectAsStateWithLifecycle()
     val pendingImportText by viewModel.pendingImportText.collectAsStateWithLifecycle()
+    val pendingImportWordCount by viewModel.pendingImportWordCount.collectAsStateWithLifecycle()
 
     var showDeleteNovelDialog by remember { mutableStateOf(false) }
     var chapterToDeleteId by remember { mutableStateOf<String?>(null) }
@@ -136,7 +138,7 @@ fun NovelDetailScreen(
         }
     }
 
-    var pendingExportSelectedOnly by remember { mutableStateOf(false) }
+    var pendingExportSelectedOnly by rememberSaveable { mutableStateOf(false) }
 
     val createEpubLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/epub+zip")
@@ -182,48 +184,50 @@ fun NovelDetailScreen(
                             Icon(Icons.Default.Search, contentDescription = "Search inside novel")
                         }
                     }
-                    IconButton(
-                        onClick = { showEditMetaDialog = true },
-                        modifier = Modifier.testTag("detail_edit_meta_button")
-                    ) {
-                        Icon(Icons.Default.Edit, contentDescription = "Edit Novel Info")
-                    }
-                    var novelMenuOpen by remember { mutableStateOf(false) }
-                    Box {
+                    if (currentNovel != null) {
                         IconButton(
-                            onClick = { novelMenuOpen = true },
-                            modifier = Modifier.testTag("detail_novel_menu_button")
+                            onClick = { showEditMetaDialog = true },
+                            modifier = Modifier.testTag("detail_edit_meta_button")
                         ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More options")
+                            Icon(Icons.Default.Edit, contentDescription = "Edit Novel Info")
                         }
-                        DropdownMenu(
-                            expanded = novelMenuOpen,
-                            onDismissRequest = { novelMenuOpen = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Manage shelves") },
-                                leadingIcon = { Icon(Icons.Outlined.CollectionsBookmark, contentDescription = null) },
-                                onClick = {
-                                    novelMenuOpen = false
-                                    showShelvesSheet = true
-                                },
-                                modifier = Modifier.testTag("detail_manage_shelves_button")
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Delete novel", color = MaterialTheme.colorScheme.error) },
-                                onClick = {
-                                    novelMenuOpen = false
-                                    showDeleteNovelDialog = true
-                                },
-                                modifier = Modifier.testTag("detail_delete_novel_button")
-                            )
+                        var novelMenuOpen by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(
+                                onClick = { novelMenuOpen = true },
+                                modifier = Modifier.testTag("detail_novel_menu_button")
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More options")
+                            }
+                            DropdownMenu(
+                                expanded = novelMenuOpen,
+                                onDismissRequest = { novelMenuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Manage shelves") },
+                                    leadingIcon = { Icon(Icons.Outlined.CollectionsBookmark, contentDescription = null) },
+                                    onClick = {
+                                        novelMenuOpen = false
+                                        showShelvesSheet = true
+                                    },
+                                    modifier = Modifier.testTag("detail_manage_shelves_button")
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete novel", color = MaterialTheme.colorScheme.error) },
+                                    onClick = {
+                                        novelMenuOpen = false
+                                        showDeleteNovelDialog = true
+                                    },
+                                    modifier = Modifier.testTag("detail_delete_novel_button")
+                                )
+                            }
                         }
                     }
                 }
             )
         }
     ) { innerPadding ->
-        if (currentNovel == null || !chaptersLoaded) {
+        if (!novelLoaded || !chaptersLoaded) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -231,6 +235,23 @@ fun NovelDetailScreen(
                 contentAlignment = Alignment.Center
             ) {
                 CircularProgressIndicator()
+            }
+            return@Scaffold
+        }
+        if (currentNovel == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentAlignment = Alignment.Center
+            ) {
+                EmptyState(
+                    icon = Icons.Default.Book,
+                    title = "Novel not found",
+                    message = "This novel is no longer in your library.",
+                    actionText = "Go Back",
+                    onActionClick = onBackClick
+                )
             }
             return@Scaffold
         }
@@ -332,7 +353,7 @@ fun NovelDetailScreen(
                         onOpenVoices = onOpenVoices,
                         onOpenReplacements = onOpenReplacements,
                         onExportEpub = {
-                            val safeName = currentNovel.title.replace(Regex("[^a-zA-Z0-9.-]"), "_").trim('_')
+                            val safeName = currentNovel.title.replace(Regex("[^a-zA-Z0-9.-]"), "_").trim('_').ifBlank { "novel" }
                             pendingExportSelectedOnly = false
                             createEpubLauncher.launch("$safeName.epub")
                         }

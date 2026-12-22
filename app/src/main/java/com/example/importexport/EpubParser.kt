@@ -2,6 +2,7 @@ package com.example.importexport
 
 import android.content.Context
 import android.net.Uri
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.regex.Pattern
 import java.util.zip.ZipEntry
@@ -16,6 +17,47 @@ data class EpubBook(
 
 object EpubParser {
 
+    private const val MAX_EPUB_FILE_BYTES = 100L * 1024 * 1024 // 100 MB
+    private const val MAX_ENTRY_BYTES = 10L * 1024 * 1024 // 10 MB per ZIP entry
+    private const val MAX_TOTAL_DECOMPRESSED_BYTES = 80L * 1024 * 1024 // 80 MB total
+
+    private val ROOTFILE_PATTERN = Pattern.compile(
+        "<rootfile\\b[^>]*?\\sfull-path\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?>",
+        Pattern.CASE_INSENSITIVE
+    )
+    private val ITEM_ID_HREF_PATTERN = Pattern.compile(
+        "<item\\b[^>]*?\\sid\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?\\shref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?>",
+        Pattern.CASE_INSENSITIVE
+    )
+    private val ITEM_HREF_ID_PATTERN = Pattern.compile(
+        "<item\\b[^>]*?\\shref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?\\sid\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?>",
+        Pattern.CASE_INSENSITIVE
+    )
+    private val SPINE_ITEMREF_PATTERN = Pattern.compile(
+        "<itemref\\b[^>]*?\\sidref\\s*=\\s*[\"']([^\"']+)[\"'][^>]*?>",
+        Pattern.CASE_INSENSITIVE
+    )
+    private val HEADING_PATTERN = Pattern.compile(
+        "<h([1-2])\\b[^>]*>(.*?)</h\\1>",
+        Pattern.CASE_INSENSITIVE or Pattern.DOTALL
+    )
+    private val TITLE_PATTERN = Pattern.compile(
+        "<title\\b[^>]*>(.*?)</title>",
+        Pattern.CASE_INSENSITIVE or Pattern.DOTALL
+    )
+    private val HTML_TAG_REGEX = Regex("<[^>]+>")
+    private val SCRIPT_REGEX = Regex("(?is)<script\\b[^>]*>.*?</script>")
+    private val STYLE_REGEX = Regex("(?is)<style\\b[^>]*>.*?</style>")
+    private val HEAD_REGEX = Regex("(?is)<head\\b[^>]*>.*?</head>")
+    private val TITLE_REMOVE_REGEX = Regex("(?is)<title\\b[^>]*>.*?</title>")
+    private val COMMENT_REGEX = Regex("(?s)<!--.*?-->")
+    private val FIRST_HEADING_REGEX = Regex("(?is)<h([1-2])\\b[^>]*>.*?</h\\1>")
+    private val BR_REGEX = Regex("(?i)<br\\s*/?>")
+    private val BLOCK_END_REGEX = Regex("(?i)</(p|div|h[1-6]|li|blockquote)>")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val DEC_ENTITY_REGEX = Regex("&#(\\d+);")
+    private val HEX_ENTITY_REGEX = Regex("&#[xX]([0-9a-fA-F]+);")
+
     fun isEpubFile(fileNameOrPath: String?): Boolean {
         return fileNameOrPath?.lowercase()?.endsWith(".epub") == true
     }
@@ -25,7 +67,17 @@ object EpubParser {
         try {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output ->
-                    input.copyTo(output)
+                    val buffer = ByteArray(8192)
+                    var totalCopied = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        totalCopied += read
+                        if (totalCopied > MAX_EPUB_FILE_BYTES) {
+                            throw IllegalArgumentException("EPUB file exceeds maximum supported size (100 MB).")
+                        }
+                        output.write(buffer, 0, read)
+                    }
                 }
             } ?: throw IllegalStateException("Could not open input stream for URI: $uri")
 
@@ -40,19 +92,30 @@ object EpubParser {
     fun parseEpubFile(file: File): EpubBook {
         val zipFile = ZipFile(file)
         try {
+            // Index all ZIP entries once for O(1) case-insensitive normalized lookup
+            val entryIndex = HashMap<String, ZipEntry>()
+            val entriesEnum = zipFile.entries()
+            while (entriesEnum.hasMoreElements()) {
+                val entry = entriesEnum.nextElement()
+                val normKey = normalizePath(entry.name).removePrefix("/").lowercase()
+                entryIndex.putIfAbsent(normKey, entry)
+            }
+
+            val totalBytesRead = LongArray(1)
+
             // 1. Locate OPF file path from META-INF/container.xml
-            val containerEntry = findZipEntry(zipFile, "META-INF/container.xml")
+            val containerEntry = findZipEntry(zipFile, entryIndex, "META-INF/container.xml")
                 ?: throw IllegalArgumentException("Invalid EPUB: META-INF/container.xml not found")
 
-            val containerXml = zipFile.getInputStream(containerEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val containerXml = readEntryText(zipFile, containerEntry, totalBytesRead)
             val rawOpfPath = extractOpfPath(containerXml)
                 ?: throw IllegalArgumentException("Invalid EPUB: could not find rootfile in container.xml")
-            val opfPath = normalizePath(rawOpfPath)
+            val opfPath = normalizePath(unescapeXmlAttr(rawOpfPath))
 
-            val opfEntry = findZipEntry(zipFile, opfPath)
+            val opfEntry = findZipEntry(zipFile, entryIndex, opfPath)
                 ?: throw IllegalArgumentException("Invalid EPUB: OPF file not found at $opfPath")
 
-            val opfXml = zipFile.getInputStream(opfEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val opfXml = readEntryText(zipFile, opfEntry, totalBytesRead)
             val opfDir = if (opfPath.contains('/')) opfPath.substringBeforeLast('/') + "/" else ""
 
             // 2. Parse metadata
@@ -62,32 +125,33 @@ object EpubParser {
 
             // 3. Parse manifest (id -> href)
             val manifestMap = mutableMapOf<String, String>()
-            val manifestOrder = mutableListOf<String>()
-            val itemMatcher = Pattern.compile("<item\\s+[^>]*?id=[\"']([^\"']+)[\"'][^>]*?href=[\"']([^\"']+)[\"'][^>]*?>", Pattern.CASE_INSENSITIVE).matcher(opfXml)
+            val manifestOrderSet = LinkedHashSet<String>()
+            val itemMatcher = ITEM_ID_HREF_PATTERN.matcher(opfXml)
             while (itemMatcher.find()) {
-                val id = itemMatcher.group(1)
-                val href = itemMatcher.group(2)
+                val id = itemMatcher.group(1)?.let { unescapeXmlAttr(it) }
+                val href = itemMatcher.group(2)?.let { unescapeXmlAttr(it) }
                 if (id != null && href != null) {
                     manifestMap[id] = href
-                    if (!manifestOrder.contains(href)) manifestOrder.add(href)
+                    manifestOrderSet.add(href)
                 }
             }
             // Also check reversed attribute order href then id
-            val itemMatcherRev = Pattern.compile("<item\\s+[^>]*?href=[\"']([^\"']+)[\"'][^>]*?id=[\"']([^\"']+)[\"'][^>]*?>", Pattern.CASE_INSENSITIVE).matcher(opfXml)
+            val itemMatcherRev = ITEM_HREF_ID_PATTERN.matcher(opfXml)
             while (itemMatcherRev.find()) {
-                val href = itemMatcherRev.group(1)
-                val id = itemMatcherRev.group(2)
+                val href = itemMatcherRev.group(1)?.let { unescapeXmlAttr(it) }
+                val id = itemMatcherRev.group(2)?.let { unescapeXmlAttr(it) }
                 if (id != null && href != null && !manifestMap.containsKey(id)) {
                     manifestMap[id] = href
-                    if (!manifestOrder.contains(href)) manifestOrder.add(href)
+                    manifestOrderSet.add(href)
                 }
             }
+            val manifestOrder = manifestOrderSet.toList()
 
             // 4. Parse spine order
             val spineIds = mutableListOf<String>()
-            val spineMatcher = Pattern.compile("<itemref\\s+[^>]*?idref=[\"']([^\"']+)[\"'][^>]*?>", Pattern.CASE_INSENSITIVE).matcher(opfXml)
+            val spineMatcher = SPINE_ITEMREF_PATTERN.matcher(opfXml)
             while (spineMatcher.find()) {
-                val idref = spineMatcher.group(1)
+                val idref = spineMatcher.group(1)?.let { unescapeXmlAttr(it) }
                 if (idref != null) {
                     spineIds.add(idref)
                 }
@@ -128,9 +192,9 @@ object EpubParser {
                         normalizePath(opfDir + decodedHref)
                     }
 
-                    val entry = findZipEntry(zipFile, fullPath) ?: continue
+                    val entry = findZipEntry(zipFile, entryIndex, fullPath) ?: continue
 
-                    val html = zipFile.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val html = readEntryText(zipFile, entry, totalBytesRead)
                     val (chapterTitle, chapterText) = parseHtmlChapter(html, "Chapter $chapterIndex")
 
                     if (chapterText.isNotBlank()) {
@@ -179,8 +243,45 @@ object EpubParser {
         }
     }
 
+    /**
+     * Reads a single ZIP entry with strict per-entry and cumulative decompression bounds
+     * so malformed or hostile EPUBs (Zip Bombs) cannot exhaust device memory.
+     */
+    private fun readEntryText(zipFile: ZipFile, entry: ZipEntry, totalBytesRead: LongArray): String {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var entryBytes = 0L
+        zipFile.getInputStream(entry).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                entryBytes += read
+                if (entryBytes > MAX_ENTRY_BYTES) {
+                    throw IllegalArgumentException("EPUB entry '${entry.name}' exceeds maximum supported size (10 MB).")
+                }
+                totalBytesRead[0] += read
+                if (totalBytesRead[0] > MAX_TOTAL_DECOMPRESSED_BYTES) {
+                    throw IllegalArgumentException("EPUB decompressed content exceeds maximum supported size (80 MB).")
+                }
+                out.write(buffer, 0, read)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun unescapeXmlAttr(input: String): String {
+        if (!input.contains('&')) return input
+        return input
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    }
+
     private fun extractOpfPath(containerXml: String): String? {
-        val matcher = Pattern.compile("<rootfile\\s+[^>]*?full-path=[\"']([^\"']+)[\"'][^>]*?>", Pattern.CASE_INSENSITIVE).matcher(containerXml)
+        val matcher = ROOTFILE_PATTERN.matcher(containerXml)
         return if (matcher.find()) matcher.group(1) else null
     }
 
@@ -188,45 +289,45 @@ object EpubParser {
         val pattern = Pattern.compile("<$tagName\\b[^>]*>(.*?)</$tagName>", Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
         val matcher = pattern.matcher(xml)
         return if (matcher.find()) {
-            matcher.group(1)?.replace(Regex("<[^>]+>"), "")?.trim() ?: ""
+            matcher.group(1)?.replace(HTML_TAG_REGEX, "")?.trim() ?: ""
         } else {
             ""
         }
     }
 
     private fun parseHtmlChapter(html: String, defaultTitle: String): Pair<String, String> {
-        // Extract title from <title>, <h1>, <h2> or <h3>
+        // Extract title from <h1>, <h2> or <title>
         var title = ""
-        val h1Matcher = Pattern.compile("<h[1-2]\\b[^>]*>(.*?)</h[1-2]>", Pattern.CASE_INSENSITIVE or Pattern.DOTALL).matcher(html)
+        val h1Matcher = HEADING_PATTERN.matcher(html)
         if (h1Matcher.find()) {
-            title = h1Matcher.group(1)?.replace(Regex("<[^>]+>"), "")?.trim() ?: ""
+            title = h1Matcher.group(2)?.replace(HTML_TAG_REGEX, "")?.trim() ?: ""
         }
         if (title.isBlank()) {
-            val titleMatcher = Pattern.compile("<title\\b[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE or Pattern.DOTALL).matcher(html)
+            val titleMatcher = TITLE_PATTERN.matcher(html)
             if (titleMatcher.find()) {
-                title = titleMatcher.group(1)?.replace(Regex("<[^>]+>"), "")?.trim() ?: ""
+                title = titleMatcher.group(1)?.replace(HTML_TAG_REGEX, "")?.trim() ?: ""
             }
         }
 
         // Clean text formatting
         var text = html
         // Remove <script> and <style>
-        text = text.replace(Regex("(?is)<script.*?</script>"), "")
-        text = text.replace(Regex("(?is)<style.*?</style>"), "")
+        text = text.replace(SCRIPT_REGEX, "")
+        text = text.replace(STYLE_REGEX, "")
         // Remove <head> (its <title> text would otherwise leak into the body) and comments
-        text = text.replace(Regex("(?is)<head\\b[^>]*>.*?</head>"), "")
-        text = text.replace(Regex("(?is)<title\\b[^>]*>.*?</title>"), "")
-        text = text.replace(Regex("(?s)<!--.*?-->"), "")
+        text = text.replace(HEAD_REGEX, "")
+        text = text.replace(TITLE_REMOVE_REGEX, "")
+        text = text.replace(COMMENT_REGEX, "")
         // Remove the first heading: it is already used as the chapter title and the
         // reader renders the title separately, so keeping it would duplicate it.
-        text = text.replaceFirst(Regex("(?is)<h[1-2]\\b[^>]*>.*?</h[1-2]>"), "")
+        text = text.replaceFirst(FIRST_HEADING_REGEX, "")
 
         // Replace line break tags
-        text = text.replace(Regex("(?i)<br\\s*/?>"), "\n")
-        text = text.replace(Regex("(?i)</(p|div|h[1-6]|li|blockquote)>"), "\n\n")
+        text = text.replace(BR_REGEX, "\n")
+        text = text.replace(BLOCK_END_REGEX, "\n\n")
 
         // Strip remaining HTML tags
-        text = text.replace(Regex("<[^>]+>"), "")
+        text = text.replace(HTML_TAG_REGEX, "")
 
         // Unescape entities
         text = cleanHtmlEntities(text)
@@ -252,7 +353,7 @@ object EpubParser {
     }
 
     private fun normalizeForCompare(s: String): String =
-        s.trim().trimStart('#').trim().replace(Regex("\\s+"), " ").lowercase()
+        s.trim().trimStart('#').trim().replace(WHITESPACE_REGEX, " ").lowercase()
 
     fun cleanHtmlEntities(input: String): String {
         if (!input.contains('&') && !input.contains('\u00A0')) return input
@@ -277,11 +378,11 @@ object EpubParser {
             .replace("&rdquo;", "”")
 
         // Numeric entities &#123; (code points, so emoji above U+FFFF work)
-        s = s.replace(Regex("&#(\\d+);")) { match ->
+        s = s.replace(DEC_ENTITY_REGEX) { match ->
             codePointToString(match.groupValues[1].toIntOrNull(), match.value)
         }
         // Hex entities &#x1F;
-        s = s.replace(Regex("&#[xX]([0-9a-fA-F]+);")) { match ->
+        s = s.replace(HEX_ENTITY_REGEX) { match ->
             codePointToString(match.groupValues[1].toIntOrNull(16), match.value)
         }
         return s.replace("&amp;", "&").replace("\u00A0", " ")
@@ -292,14 +393,15 @@ object EpubParser {
         return String(Character.toChars(cp))
     }
 
-    private fun findZipEntry(zipFile: ZipFile, targetPath: String): ZipEntry? {
+    private fun findZipEntry(
+        zipFile: ZipFile,
+        entryIndex: Map<String, ZipEntry>,
+        targetPath: String
+    ): ZipEntry? {
         val normTarget = normalizePath(targetPath).removePrefix("/")
         zipFile.getEntry(normTarget)?.let { return it }
         zipFile.getEntry(normTarget.replace('/', '\\'))?.let { return it }
-        return zipFile.entries().asSequence().find { entry ->
-            val normName = normalizePath(entry.name).removePrefix("/")
-            normName.equals(normTarget, ignoreCase = true)
-        }
+        return entryIndex[normTarget.lowercase()]
     }
 
     private fun normalizePath(path: String): String {

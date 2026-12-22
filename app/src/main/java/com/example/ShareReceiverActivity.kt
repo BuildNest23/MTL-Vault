@@ -7,6 +7,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,10 +26,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,7 +39,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.NovelSummary
 import com.example.importexport.ChapterSplitter
+import com.example.ui.theme.AppAppearance
+import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.MtlVaultTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -69,34 +75,58 @@ class ShareReceiverActivity : ComponentActivity() {
         val parsed = splitHeading(rawText)
 
         setContent {
-            MtlVaultTheme {
-                ShareDialog(
-                    body = parsed.body,
-                    detectedTitle = parsed.title,
-                    loadNovels = { repository.getNovelSummaries().first() },
-                    lastNovelId = prefs.getString(KEY_LAST_NOVEL, null),
-                    suggestTitle = { novelId -> repository.getNextDefaultChapterTitle(novelId) },
-                    onSave = { novelId, title ->
-                        repository.addChapter(novelId, title, parsed.body)
-                        prefs.edit().putString(KEY_LAST_NOVEL, novelId).apply()
-                    },
-                    onFinished = { message ->
-                        if (message != null) {
-                            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            val appearanceFlow = remember { app.settingsDataStore.appAppearanceFlow }
+            val appearance: AppAppearance? by appearanceFlow.collectAsState(initial = null)
+            val resolved = appearance
+            if (resolved != null) {
+                val systemDark = isSystemInDarkTheme()
+                val isDark = when (resolved.themeMode) {
+                    AppThemeMode.SYSTEM -> systemDark
+                    AppThemeMode.DARK -> true
+                    AppThemeMode.LIGHT -> false
+                }
+                MtlVaultTheme(
+                    darkTheme = isDark,
+                    mattePalette = resolved.mattePalette,
+                    fontPreset = resolved.fontPreset,
+                    dynamicColor = resolved.dynamicColor
+                ) {
+                    ShareDialog(
+                        body = parsed.body,
+                        detectedTitle = parsed.title,
+                        loadNovels = { repository.getNovelSummaries().first() },
+                        lastNovelId = prefs.getString(KEY_LAST_NOVEL, null),
+                        suggestTitle = { novelId -> repository.getNextDefaultChapterTitle(novelId) },
+                        onSave = { novelId, title ->
+                            val resolvedTitle = title.trim().ifBlank {
+                                repository.getNextDefaultChapterTitle(novelId)
+                            }
+                            repository.addChapter(novelId, resolvedTitle, parsed.body)
+                            prefs.edit().putString(KEY_LAST_NOVEL, novelId).apply()
+                            resolvedTitle
+                        },
+                        onFinished = { message ->
+                            if (message != null) {
+                                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                            }
+                            finish()
                         }
-                        finish()
-                    }
-                )
+                    )
+                }
             }
         }
     }
 
     private fun extractText(intent: Intent?): CharSequence? {
         if (intent == null) return null
-        return when (intent.action) {
-            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
-            else -> null
+        return try {
+            when (intent.action) {
+                Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)
+                Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -139,14 +169,14 @@ private fun ShareDialog(
     loadNovels: suspend () -> List<NovelSummary>,
     lastNovelId: String?,
     suggestTitle: suspend (String) -> String,
-    onSave: suspend (novelId: String, title: String) -> Unit,
+    onSave: suspend (novelId: String, title: String) -> String,
     onFinished: (message: String?) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     var novels by remember { mutableStateOf<List<NovelSummary>?>(null) }
-    var selectedId by remember { mutableStateOf<String?>(null) }
-    var title by remember { mutableStateOf(detectedTitle.orEmpty()) }
-    var titleEdited by remember { mutableStateOf(detectedTitle != null) }
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var title by rememberSaveable { mutableStateOf(detectedTitle.orEmpty()) }
+    var titleEdited by rememberSaveable { mutableStateOf(detectedTitle != null) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     val wordCount = remember(body) { ChapterSplitter.countWords(body) }
@@ -154,12 +184,17 @@ private fun ShareDialog(
     LaunchedEffect(Unit) {
         val list = try {
             loadNovels()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             emptyList()
         }
         novels = list
-        // Library is sorted by last update, so the first novel is the one you added to last.
-        selectedId = list.firstOrNull { it.id == lastNovelId }?.id ?: list.firstOrNull()?.id
+        // Keep the user's chosen novel across rotation if it still exists.
+        if (selectedId == null || list.none { it.id == selectedId }) {
+            // Library is sorted by last update, so the first novel is the one you added to last.
+            selectedId = list.firstOrNull { it.id == lastNovelId }?.id ?: list.firstOrNull()?.id
+        }
     }
 
     LaunchedEffect(selectedId) {
@@ -167,7 +202,9 @@ private fun ShareDialog(
         if (!titleEdited) {
             title = try {
                 suggestTitle(id)
-            } catch (e: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 ""
             }
         }
@@ -249,8 +286,15 @@ private fun ShareDialog(
                     saving = true
                     scope.launch {
                         try {
-                            onSave(id, finalTitle)
-                            onFinished("Saved to \"$novelTitle\"" + if (finalTitle.isNotEmpty()) ": $finalTitle" else "")
+                            val savedTitle = onSave(id, finalTitle)
+                            val toastText = if (novelTitle.isNotBlank()) {
+                                "Saved to \"$novelTitle\": $savedTitle"
+                            } else {
+                                "Saved: $savedTitle"
+                            }
+                            onFinished(toastText)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             saving = false
                             error = "Could not save: ${e.message ?: "unknown error"}"

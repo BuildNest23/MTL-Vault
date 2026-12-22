@@ -8,13 +8,13 @@ import com.example.importexport.ChapterSplitter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -41,6 +41,9 @@ class ChapterEditorViewModel(
     private val _hasUnsavedChanges = MutableStateFlow(false)
     val hasUnsavedChanges: StateFlow<Boolean> = _hasUnsavedChanges.asStateFlow()
 
+    private val _isLoading = MutableStateFlow(true)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
     private val _isSaving = MutableStateFlow(false)
     val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
 
@@ -49,28 +52,32 @@ class ChapterEditorViewModel(
     private var initialContent: String = ""
     private var wordCountJob: Job? = null
 
-    private val _events = MutableSharedFlow<EditorEvent>()
-    val events: SharedFlow<EditorEvent> = _events.asSharedFlow()
+    private val _events = Channel<EditorEvent>(Channel.BUFFERED)
+    val events: Flow<EditorEvent> = _events.receiveAsFlow()
 
     init {
         viewModelScope.launch {
-            if (chapterId != null) {
-                val existing = repository.getChapterByIdSync(chapterId)
-                if (existing != null) {
-                    initialEntity = existing
-                    initialTitle = existing.title
-                    initialContent = existing.content
-                    _title.value = existing.title
-                    _content.value = existing.content
-                    _wordCount.value = existing.wordCount
+            try {
+                if (chapterId != null) {
+                    val existing = repository.getChapterByIdSync(chapterId)
+                    if (existing != null) {
+                        initialEntity = existing
+                        initialTitle = existing.title
+                        initialContent = existing.content
+                        _title.value = existing.title
+                        _content.value = existing.content
+                        _wordCount.value = existing.wordCount
+                        _hasUnsavedChanges.value = false
+                    }
+                } else {
+                    val nextTitle = repository.getNextDefaultChapterTitle(novelId)
+                    initialTitle = nextTitle
+                    initialContent = ""
+                    _title.value = nextTitle
                     _hasUnsavedChanges.value = false
                 }
-            } else {
-                val nextTitle = repository.getNextDefaultChapterTitle(novelId)
-                initialTitle = nextTitle
-                initialContent = ""
-                _title.value = nextTitle
-                _hasUnsavedChanges.value = false
+            } finally {
+                _isLoading.value = false
             }
         }
     }
@@ -98,37 +105,42 @@ class ChapterEditorViewModel(
     }
 
     fun saveChapter() {
-        if (_isSaving.value) return
+        if (_isSaving.value || _isLoading.value) return
         _isSaving.value = true
         val curTitle = _title.value.trim()
         val curContent = _content.value
 
         viewModelScope.launch {
             try {
-                if (initialEntity != null) {
-                    val original = initialEntity!!
+                if (chapterId != null) {
+                    val original = initialEntity ?: repository.getChapterByIdSync(chapterId)
+                    if (original == null) {
+                        _isSaving.value = false
+                        _events.send(EditorEvent.ShowToast("Chapter no longer exists."))
+                        return@launch
+                    }
                     repository.updateChapterText(
                         chapter = original,
                         title = curTitle.ifBlank { original.title },
                         content = curContent
                     )
-                    _events.emit(EditorEvent.ShowToast("Chapter updated."))
+                    _events.send(EditorEvent.ShowToast("Chapter updated."))
                 } else {
                     repository.addChapter(
                         novelId = novelId,
                         title = curTitle.ifBlank { "Chapter" },
                         content = curContent
                     )
-                    _events.emit(EditorEvent.ShowToast("Chapter added."))
+                    _events.send(EditorEvent.ShowToast("Chapter added."))
                 }
                 _hasUnsavedChanges.value = false
-                _events.emit(EditorEvent.ChapterSaved)
+                _events.send(EditorEvent.ChapterSaved)
             } catch (e: CancellationException) {
                 _isSaving.value = false
                 throw e
             } catch (e: Exception) {
                 _isSaving.value = false
-                _events.emit(EditorEvent.ShowToast("Failed to save chapter: ${e.localizedMessage}"))
+                _events.send(EditorEvent.ShowToast("Failed to save chapter: ${e.localizedMessage}"))
             }
         }
     }

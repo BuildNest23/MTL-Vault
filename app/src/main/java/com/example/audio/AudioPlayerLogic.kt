@@ -111,12 +111,20 @@ class SleepTimerLogic {
 
     /**
      * Volume from 0.0 to 1.0. It is 1.0 until the last 30 seconds, then falls to 0.0.
-     * @param chapterRemainingMs time left in the current chapter, used for end of chapter
+     * @param chapterRemainingMs time left in the current chapter (in book time), used for end of chapter
+     * @param speed current playback speed, used to convert book time to real time
      */
-    fun volumeFactor(chapterRemainingMs: Long): Float {
+    fun volumeFactor(chapterRemainingMs: Long, speed: Float = 1f): Float {
         val remaining = when (state.kind) {
             SleepKind.TIMED -> state.remainingMs
-            SleepKind.END_OF_CHAPTER -> chapterRemainingMs
+            SleepKind.END_OF_CHAPTER -> {
+                val safeSpeed = if (speed > 0f) speed else 1f
+                if (chapterRemainingMs >= Long.MAX_VALUE / 2) {
+                    Long.MAX_VALUE
+                } else {
+                    (chapterRemainingMs.coerceAtLeast(0L) / safeSpeed.toDouble()).toLong()
+                }
+            }
             SleepKind.OFF -> return 1f
         }
         if (remaining >= FADE_MS) return 1f
@@ -147,9 +155,15 @@ class ListeningTracker {
     /** Call about once a second while playing. [nowMs] must come from a steady clock. */
     fun tick(nowMs: Long, speed: Float) {
         if (lastTickMs >= 0L) {
-            val delta = (nowMs - lastTickMs).coerceIn(0L, MAX_GAP_MS)
-            listenedMs += delta
-            bookMs += (delta * speed).toLong()
+            val gap = nowMs - lastTickMs
+            if (gap > MAX_GAP_MS) {
+                lastTickMs = nowMs
+                return
+            }
+            if (gap > 0L) {
+                listenedMs += gap
+                bookMs += (gap * speed).toLong()
+            }
         }
         lastTickMs = nowMs
     }
@@ -215,14 +229,27 @@ object ChapterNavigator {
 
     /** Which chapter a spot belongs to, or -1 if there are no chapters. */
     fun indexAt(spans: List<ChapterSpan>, fileIndex: Int, positionMs: Long): Int {
-        val exact = spans.indexOfFirst {
-            it.fileIndex == fileIndex && positionMs >= it.startMs && positionMs < it.endMs
+        if (spans.isEmpty()) return -1
+        var lo = 0
+        var hi = spans.lastIndex
+        var candidate = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val s = spans[mid]
+            val cmp = if (s.fileIndex != fileIndex) {
+                s.fileIndex.compareTo(fileIndex)
+            } else {
+                s.startMs.compareTo(positionMs)
+            }
+            if (cmp <= 0) {
+                candidate = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
         }
-        if (exact >= 0) return exact
-        // Past the end of the last chapter in the file, or a chapter whose length is not known yet.
-        val inFile = spans.indexOfLast { it.fileIndex == fileIndex && it.startMs <= positionMs }
-        if (inFile >= 0) return inFile
-        return if (spans.isEmpty()) -1 else 0
+        if (candidate >= 0 && spans[candidate].fileIndex == fileIndex) return candidate
+        return 0
     }
 
     /** The start of the chapter after [currentIndex], or null if it is the last. */
@@ -262,7 +289,7 @@ object ChapterNavigator {
         var index = fileIndex.coerceIn(0, durationsMs.lastIndex)
         var position = positionMs + deltaMs
 
-        while (position < 0L && index > 0) {
+        while (position < 0L && index > 0 && durationsMs[index - 1] > 0L) {
             index--
             position += durationsMs[index]
         }

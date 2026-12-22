@@ -8,6 +8,7 @@ import com.example.audio.AudioPlaybackService
 import com.example.audio.AudioPlayerController
 import com.example.audio.PlaybackCoordinator
 import com.example.data.database.AppDatabase
+import com.example.data.model.ReaderSettings
 import com.example.data.preferences.SettingsDataStore
 import com.example.data.repository.AudioRepository
 import com.example.data.repository.NovelRepository
@@ -52,6 +53,9 @@ class MtlVaultApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLogger.voiceCountProvider = {
+            if (::ttsManager.isInitialized) ttsManager.getPhoneVoices().size else null
+        }
         AppLogger.init(this)
         database = AppDatabase.getInstance(this)
         settingsDataStore = SettingsDataStore(this)
@@ -64,7 +68,6 @@ class MtlVaultApplication : Application() {
             shelfDao = database.shelfDao()
         )
         ttsManager = TtsManager(this)
-        AppLogger.voiceCountProvider = { ttsManager.getPhoneVoices().size }
 
         audioRepository = AudioRepository(database.audioDao())
         audioImporter = AudioImporter(this)
@@ -87,24 +90,52 @@ class MtlVaultApplication : Application() {
         )
 
         appScope.launch {
+            var prevSettings: ReaderSettings? = null
             settingsDataStore.settingsFlow.collect { settings ->
+                val prev = prevSettings
                 AppLogger.isDetailedLogging = settings.detailedLogging
-                ttsManager.setSpeechRate(settings.ttsRate)
-                ttsManager.setSpeechPitch(settings.ttsPitch)
-                ttsManager.configureEngines(
-                    engine = settings.ttsEngine,
-                    edgeVoice = settings.edgeVoice,
-                    apiType = settings.effectiveApiType,
-                    apiUrl = settings.apiUrl,
-                    apiKey = settings.activeApiKey(),
-                    apiModel = settings.activeApiModel(),
-                    apiVoice = settings.activeApiVoice()
-                )
-                ttsManager.setEdgeWifiOnly(settings.edgeWifiOnly)
-                ttsManager.setPhoneEngine(settings.phoneEngine)
-                if (settings.ttsVoice.isNotBlank()) {
+                if (prev == null || prev.ttsRate != settings.ttsRate) {
+                    ttsManager.setSpeechRate(settings.ttsRate)
+                }
+                if (prev == null || prev.ttsPitch != settings.ttsPitch) {
+                    ttsManager.setSpeechPitch(settings.ttsPitch)
+                }
+                val newApiKey = settings.activeApiKey()
+                val newApiModel = settings.activeApiModel()
+                val newApiVoice = settings.activeApiVoice()
+                if (prev == null ||
+                    prev.ttsEngine != settings.ttsEngine ||
+                    prev.edgeVoice != settings.edgeVoice ||
+                    prev.effectiveApiType != settings.effectiveApiType ||
+                    prev.apiUrl != settings.apiUrl ||
+                    prev.activeApiKey() != newApiKey ||
+                    prev.activeApiModel() != newApiModel ||
+                    prev.activeApiVoice() != newApiVoice
+                ) {
+                    ttsManager.configureEngines(
+                        engine = settings.ttsEngine,
+                        edgeVoice = settings.edgeVoice,
+                        apiType = settings.effectiveApiType,
+                        apiUrl = settings.apiUrl,
+                        apiKey = newApiKey,
+                        apiModel = newApiModel,
+                        apiVoice = newApiVoice
+                    )
+                }
+                if (prev == null || prev.edgeWifiOnly != settings.edgeWifiOnly) {
+                    ttsManager.setEdgeWifiOnly(settings.edgeWifiOnly)
+                }
+                if (prev == null || prev.phoneEngine != settings.phoneEngine) {
+                    ttsManager.setPhoneEngine(settings.phoneEngine)
+                }
+                if (prev == null) {
+                    if (settings.ttsVoice.isNotBlank()) {
+                        ttsManager.setVoice(settings.ttsVoice)
+                    }
+                } else if (prev.ttsVoice != settings.ttsVoice) {
                     ttsManager.setVoice(settings.ttsVoice)
                 }
+                prevSettings = settings
             }
         }
     }

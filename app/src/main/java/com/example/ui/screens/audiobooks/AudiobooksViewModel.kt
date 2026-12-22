@@ -63,7 +63,10 @@ class AudiobooksViewModel(
 
     /** Starts a finished (or any) book again from the beginning. */
     fun restart(bookId: String) {
-        viewModelScope.launch { repository.restart(bookId) }
+        viewModelScope.launch {
+            repository.restart(bookId)
+            controller.resetCurrentBookToStart(bookId)
+        }
     }
 
     /** Changes the title and author of a book. */
@@ -84,7 +87,9 @@ class AudiobooksViewModel(
      */
     fun deleteBook(book: AudioBookEntity) {
         viewModelScope.launch {
-            if (controller.state.value.bookId == book.id) controller.close()
+            if (controller.state.value.bookId == book.id) {
+                controller.closeAndWait()
+            }
 
             val files = repository.getFiles(book.id)
             val others = repository.getAllBooks().filter { it.id != book.id }
@@ -98,11 +103,9 @@ class AudiobooksViewModel(
                 repository.getFiles(other.id).forEach { stillUsedAddresses.add(it.uri) }
             }
             val source = book.sourceUri?.takeIf { it !in stillUsedAddresses }
-            val fileUris = if (book.sourceUri != null) {
-                emptyList()
-            } else {
-                files.map { it.uri }.filter { it !in stillUsedAddresses }
-            }
+            // Always collect file URIs too so any re-linked file's individual SAF permission
+            // is released even when the book was originally imported from a folder.
+            val fileUris = files.map { it.uri }.filter { it !in stillUsedAddresses }
             importer.releasePermissions(source, fileUris)
 
             _messages.tryEmit("\"${book.title}\" removed. Your audio files were not deleted.")

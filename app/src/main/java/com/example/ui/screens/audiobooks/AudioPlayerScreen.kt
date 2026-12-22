@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,6 +94,7 @@ fun AudioPlayerScreen(
 
     var sheet by remember { mutableStateOf(PlayerSheet.NONE) }
     var menuOpen by remember { mutableStateOf(false) }
+    var pendingRelinkFileIndex by rememberSaveable { mutableStateOf<Int?>(null) }
     val snackbarHost = remember { SnackbarHostState() }
 
     LaunchedEffect(viewModel) {
@@ -100,7 +102,15 @@ fun AudioPlayerScreen(
     }
 
     val relinkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.relinkMissingFile(uri)
+        val capturedIndex = pendingRelinkFileIndex
+        pendingRelinkFileIndex = null
+        if (uri != null) {
+            if (capturedIndex != null) {
+                viewModel.relinkMissingFile(uri, capturedIndex)
+            } else {
+                viewModel.relinkMissingFile(uri)
+            }
+        }
     }
 
     val title = state.title.ifBlank { book?.title.orEmpty() }
@@ -266,7 +276,10 @@ fun AudioPlayerScreen(
                         Spacer(modifier = Modifier.height(14.dp))
                         MissingFileNotice(
                             fileName = state.missingFileName.orEmpty(),
-                            onRelink = { relinkPicker.launch(arrayOf("audio/*", "application/octet-stream")) }
+                            onRelink = {
+                                pendingRelinkFileIndex = state.fileIndex
+                                relinkPicker.launch(arrayOf("*/*"))
+                            }
                         )
                     } else if (state.status == PlaybackStatus.ERROR && !state.error.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(14.dp))

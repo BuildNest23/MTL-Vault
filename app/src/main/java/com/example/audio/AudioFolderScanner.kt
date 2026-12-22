@@ -81,11 +81,17 @@ class AudioFolderScanner(context: Context) {
 
             try {
                 resolver.query(childrenUri, columns, null, null, null)?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    if (idIdx < 0 || nameIdx < 0) return@use
+
                     while (cursor.moveToNext()) {
-                        val id = cursor.getString(0).orEmpty()
-                        val name = cursor.getString(1).orEmpty()
-                        val mime = cursor.getString(2).orEmpty()
-                        val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                        val id = if (cursor.isNull(idIdx)) "" else cursor.getString(idIdx).orEmpty()
+                        val name = if (cursor.isNull(nameIdx)) "" else cursor.getString(nameIdx).orEmpty()
+                        val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx).orEmpty() else ""
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
                         if (id.isEmpty() || name.isEmpty() || name.startsWith(".")) continue
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
@@ -122,7 +128,10 @@ class AudioFolderScanner(context: Context) {
                 // An unreadable folder is skipped; the rest of the scan carries on.
             }
 
-            if (depth >= MAX_DEPTH) return
+            if (depth >= MAX_DEPTH) {
+                if (subfolders.isNotEmpty()) truncated = true
+                return
+            }
             for ((id, name) in subfolders) {
                 if (truncated) return
                 walk(id, if (parentPath.isEmpty()) name else "$parentPath/$name", depth + 1)
@@ -152,7 +161,10 @@ class AudioFolderScanner(context: Context) {
                 arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
                 null, null, null
             )?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                if (nameIdx >= 0 && cursor.moveToFirst() && !cursor.isNull(nameIdx)) {
+                    cursor.getString(nameIdx).orEmpty()
+                } else ""
             }.orEmpty()
         } catch (e: Exception) {
             ""

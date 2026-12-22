@@ -33,10 +33,15 @@ object AppLogger {
     @Volatile
     var voiceCountProvider: (() -> Int?)? = null
 
+    private data class QueuedLogEntry(val generation: Long, val text: String)
+
     private val memoryLog = ArrayDeque<String>(MAX_MEMORY_LINES)
     private val fileLock = Any()
-    private val logChannel = Channel<String>(capacity = 2000)
+    private val logChannel = Channel<QueuedLogEntry>(capacity = 2000)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var logGeneration: Long = 0L
 
     @Volatile
     private var isInitialized = false
@@ -59,9 +64,6 @@ object AppLogger {
             try {
                 val appCtx = context.applicationContext ?: context
                 val dir = File(appCtx.filesDir, "logs")
-                if (!dir.exists()) {
-                    dir.mkdirs()
-                }
                 logsDir = dir
                 currentLogFile = File(dir, "app_log.txt")
                 oldLogFile = File(dir, "app_log_old.txt")
@@ -74,9 +76,16 @@ object AppLogger {
 
                 isInitialized = true
 
-                // Log system header at startup
-                i("AppLogger", "=== App Started ===")
-                i("AppLogger", buildHeader(appCtx))
+                // Write startup header off the main thread to avoid blocking cold start with disk/IPC calls
+                scope.launch {
+                    try {
+                        if (!dir.exists()) {
+                            dir.mkdirs()
+                        }
+                        i("AppLogger", "=== App Started ===")
+                        i("AppLogger", buildHeader(appCtx))
+                    } catch (_: Throwable) {}
+                }
             } catch (t: Throwable) {
                 // Logging initialization must never crash the app
                 Log.e("AppLogger", "Failed to initialize AppLogger", t)
@@ -99,8 +108,15 @@ object AppLogger {
     private fun startDiskWriter() {
         scope.launch {
             try {
-                for (entry in logChannel) {
-                    writeEntryToFile(entry)
+                val batch = ArrayList<QueuedLogEntry>(64)
+                for (first in logChannel) {
+                    batch.add(first)
+                    while (batch.size < 128) {
+                        val next = logChannel.tryReceive().getOrNull() ?: break
+                        batch.add(next)
+                    }
+                    writeBatchToFile(batch)
+                    batch.clear()
                 }
             } catch (t: Throwable) {
                 Log.e("AppLogger", "Error in disk writer loop", t)
@@ -108,21 +124,43 @@ object AppLogger {
         }
     }
 
-    private fun writeEntryToFile(entry: String) {
+    private fun writeBatchToFile(entries: List<QueuedLogEntry>) {
+        if (entries.isEmpty()) return
         synchronized(fileLock) {
-            try {
-                val file = currentLogFile ?: return
-                val oldFile = oldLogFile ?: File(file.parentFile, "app_log_old.txt")
+            writeBatchLocked(entries)
+        }
+    }
 
-                rotateIfNeeded(file, oldFile, MAX_LOG_SIZE_BYTES)
+    private fun writeBatchLocked(entries: List<QueuedLogEntry>) {
+        try {
+            val currentGen = logGeneration
+            val validEntries = entries.filter { it.generation == currentGen }
+            if (validEntries.isEmpty()) return
+            val file = currentLogFile ?: return
+            file.parentFile?.let { if (!it.exists()) it.mkdirs() }
+            val oldFile = oldLogFile ?: File(file.parentFile, "app_log_old.txt")
 
-                FileWriter(file, true).use { writer ->
-                    writer.appendLine(entry)
-                    writer.flush()
+            rotateIfNeeded(file, oldFile, MAX_LOG_SIZE_BYTES)
+
+            FileWriter(file, true).use { writer ->
+                for (entry in validEntries) {
+                    writer.appendLine(entry.text)
                 }
-            } catch (t: Throwable) {
-                Log.e("AppLogger", "Failed to write log entry to disk", t)
+                writer.flush()
             }
+        } catch (t: Throwable) {
+            Log.e("AppLogger", "Failed to write log entry to disk", t)
+        }
+    }
+
+    private fun flushPendingEntriesLocked() {
+        val pending = ArrayList<QueuedLogEntry>()
+        while (true) {
+            val next = logChannel.tryReceive().getOrNull() ?: break
+            pending.add(next)
+        }
+        if (pending.isNotEmpty()) {
+            writeBatchLocked(pending)
         }
     }
 
@@ -175,6 +213,7 @@ object AppLogger {
         synchronized(fileLock) {
             try {
                 val file = currentLogFile ?: return
+                file.parentFile?.let { if (!it.exists()) it.mkdirs() }
                 val oldFile = oldLogFile ?: File(file.parentFile, "app_log_old.txt")
 
                 rotateIfNeeded(file, oldFile, MAX_LOG_SIZE_BYTES)
@@ -277,7 +316,7 @@ object AppLogger {
 
             // Queue for async file writing
             if (isInitialized) {
-                logChannel.trySend(fullEntry)
+                logChannel.trySend(QueuedLogEntry(logGeneration, fullEntry))
             }
         } catch (_: Throwable) {
             // Logging must never throw
@@ -325,6 +364,8 @@ object AppLogger {
     fun clearLogs(context: Context): Boolean {
         val cleared = synchronized(fileLock) {
             try {
+                // Advance generation first so any already-dequeued batch from before clearLogs is discarded
+                logGeneration++
                 while (logChannel.tryReceive().isSuccess) {
                     // Discard entries queued before clearing so they aren't written afterwards
                 }
@@ -336,6 +377,14 @@ object AppLogger {
                 if (current.exists()) current.delete()
                 if (old.exists()) old.delete()
                 current.createNewFile()
+
+                // Also delete any exported log snapshots left in cacheDir/logs/
+                val cacheLogsDir = File(context.cacheDir, "logs")
+                if (cacheLogsDir.isDirectory) {
+                    cacheLogsDir.listFiles()?.forEach { file ->
+                        if (file.isFile) file.delete()
+                    }
+                }
                 true
             } catch (t: Throwable) {
                 Log.e("AppLogger", "Failed to clear logs", t)
@@ -417,6 +466,8 @@ object AppLogger {
         val currentFile = File(dir, "app_log.txt")
 
         synchronized(fileLock) {
+            flushPendingEntriesLocked()
+
             if (oldFile.exists() && oldFile.length() > 0) {
                 sb.append("--- PREVIOUS LOG (app_log_old.txt) ---\n")
                 try {
@@ -452,6 +503,10 @@ object AppLogger {
         val cacheLogsDir = File(context.cacheDir, "logs")
         if (!cacheLogsDir.exists()) {
             cacheLogsDir.mkdirs()
+        } else if (cacheLogsDir.isDirectory) {
+            cacheLogsDir.listFiles()?.forEach { old ->
+                if (old.isFile) old.delete()
+            }
         }
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val exportFile = File(cacheLogsDir, "mtl_vault_log_$timestamp.txt")

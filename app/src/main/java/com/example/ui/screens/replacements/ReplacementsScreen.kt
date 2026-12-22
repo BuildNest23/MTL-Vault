@@ -68,8 +68,11 @@ fun ReplacementsScreen(
     val enabled by viewModel.enabled.collectAsStateWithLifecycle()
     val sampleText by viewModel.sampleText.collectAsStateWithLifecycle()
     val previewResult by viewModel.previewResult.collectAsStateWithLifecycle()
+    val ruleCount by viewModel.ruleCount.collectAsStateWithLifecycle()
+    val hasUnsavedChanges by viewModel.hasUnsavedChanges.collectAsStateWithLifecycle()
 
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
     var findText by remember { mutableStateOf("") }
     var replaceText by remember { mutableStateOf("") }
     var flagCs by remember { mutableStateOf(false) }
@@ -77,8 +80,12 @@ fun ReplacementsScreen(
     val scrollState = rememberScrollState()
     val coroutineScope = rememberCoroutineScope()
 
+    val handleBack = {
+        if (hasUnsavedChanges) showDiscardDialog = true else onBackClick()
+    }
+
     BackHandler {
-        onBackClick()
+        handleBack()
     }
 
     LaunchedEffect(Unit) {
@@ -90,16 +97,12 @@ fun ReplacementsScreen(
         }
     }
 
-    val ruleCount = remember(rulesText) {
-        ReplacementEngine.parseRules(rulesText).size
-    }
-
     Scaffold(
         topBar = {
             MtlTopBar(
                 title = "Replacements",
                 subtitle = novel?.title ?: "Novel Rules",
-                onBackClick = onBackClick,
+                onBackClick = handleBack,
                 actions = {
                     Button(
                         onClick = { viewModel.saveRules() },
@@ -457,6 +460,21 @@ fun ReplacementsScreen(
                 viewModel.clearRules()
             },
             onDismiss = { showClearConfirm = false }
+        )
+    }
+
+    if (showDiscardDialog) {
+        ConfirmDialog(
+            title = "Discard Changes?",
+            message = "You have unsaved replacement rule changes. Are you sure you want to leave without saving?",
+            confirmText = "Discard",
+            cancelText = "Keep Editing",
+            isDestructive = true,
+            onConfirm = {
+                showDiscardDialog = false
+                onBackClick()
+            },
+            onDismiss = { showDiscardDialog = false }
         )
     }
 }

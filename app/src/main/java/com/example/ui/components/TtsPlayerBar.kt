@@ -63,6 +63,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -156,7 +157,7 @@ fun TtsPlayerBar(
                     if (showStatus) {
                         val total = playbackInfo.totalChunks
                         val current = playbackInfo.currentChunkIndex.coerceIn(0, (total - 1).coerceAtLeast(0))
-                        var dragValue by remember { mutableStateOf<Float?>(null) }
+                        var dragValue by remember(playbackInfo.chapterId) { mutableStateOf<Float?>(null) }
 
                         Text(
                             text = if (total > 0) "¶ ${(dragValue?.toInt() ?: current) + 1} / $total" else "Speaking…",
@@ -321,6 +322,8 @@ fun TtsPlayerBar(
         ) {
             // false = Controls page (active engine, voice, speed, pitch, sleep); true = Engines page
             var enginePage by remember { mutableStateOf(false) }
+            var rateDraft by remember(speechRate) { mutableFloatStateOf(speechRate) }
+            var pitchDraft by remember(speechPitch) { mutableFloatStateOf(speechPitch) }
             val engineKey = if (useEdge) "edge" else if (isApiActive) "api" else ""
             val activeEngineShortLabel = when (engineKey) {
                 "edge" -> "Edge neural"
@@ -348,7 +351,7 @@ fun TtsPlayerBar(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${String.format("%.1fx", speechRate)} speed • $activeEngineShortLabel",
+                            text = "${String.format("%.1fx", rateDraft)} speed • $activeEngineShortLabel",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -597,15 +600,18 @@ fun TtsPlayerBar(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = String.format("%.1fx", speechRate),
+                                    text = String.format("%.1fx", rateDraft),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             Slider(
-                                value = speechRate,
-                                onValueChange = onRateChange,
+                                value = rateDraft,
+                                onValueChange = { rateDraft = it },
+                                onValueChangeFinished = {
+                                    if (rateDraft != speechRate) onRateChange(rateDraft)
+                                },
                                 valueRange = 0.5f..2.5f,
                                 steps = 7
                             )
@@ -621,15 +627,18 @@ fun TtsPlayerBar(
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = String.format("%.1fx", speechPitch),
+                                    text = String.format("%.1fx", pitchDraft),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                             Slider(
-                                value = speechPitch,
-                                onValueChange = onPitchChange,
+                                value = pitchDraft,
+                                onValueChange = { pitchDraft = it },
+                                onValueChangeFinished = {
+                                    if (pitchDraft != speechPitch) onPitchChange(pitchDraft)
+                                },
                                 valueRange = 0.5f..2.0f,
                                 steps = 5
                             )

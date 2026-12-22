@@ -17,9 +17,18 @@ object ChapterSplitter {
     }
 
     private val AUTO_CHAPTER_REGEX = Pattern.compile(
-        // Heading words must stand alone ("Chapter 5", "Chapter One"); the short forms "ch"/"c."
-        // need a number. This stops ordinary lines such as "Carefully he..." from matching.
-        "^\\s*(?:(?:chapter|chapitre|capítulo|capitulo|अध्याय|باب)(?![\\p{L}\\p{M}\\p{N}]).*|(?:ch\\.?|c\\.)\\s*[0-9]+[a-zA-Z]?\\b.*|第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\\s*[章节節回卷话話部集篇].*)$",
+        // Heading words must be followed by a number, Roman numeral, number word, heading punctuation,
+        // or end-of-line so prose like "Chapter after chapter, he..." never triggers a false split.
+        "^\\s*(?:" +
+            "(?:chapter|chapitre|capítulo|capitulo)" +
+            "(?:\\s*#?\\s*[0-9]+[a-zA-Z]?(?![\\p{L}\\p{M}\\p{N}])" +
+            "|\\s+(?:[ivxlcdm]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|prologue|epilogue|interlude)(?![\\p{L}\\p{M}\\p{N}])" +
+            "|\\s*[:.\\-—–]" +
+            "|\\s*$).*" +
+            "|(?:अध्याय|باب)(?![\\p{L}\\p{M}\\p{N}])(?:\\s*[\\p{Nd}0-9]+|\\s*[:.\\-—–]|\\s*$).*" +
+            "|(?:ch\\.?|c\\.)\\s*[0-9]+[a-zA-Z]?\\b.*" +
+            "|第\\s*[0-9０-９零〇一二三四五六七八九十百千万两]+\\s*[章节節回卷话話部集篇].*" +
+            ")$",
         Pattern.CASE_INSENSITIVE or Pattern.UNICODE_CASE
     )
 

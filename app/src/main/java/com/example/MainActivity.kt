@@ -31,8 +31,13 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         currentIntentState.value = intent
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val prefs = getSharedPreferences("mtl_vault_prefs", MODE_PRIVATE)
+            val alreadyAsked = prefs.getBoolean("asked_post_notifications", false)
+            if (!alreadyAsked &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                prefs.edit().putBoolean("asked_post_notifications", true).apply()
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
             }
         }

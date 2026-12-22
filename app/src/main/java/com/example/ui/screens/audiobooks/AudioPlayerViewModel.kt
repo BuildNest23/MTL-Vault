@@ -95,8 +95,18 @@ class AudioPlayerViewModel(
         } else {
             viewModelScope.launch {
                 controller.open(bookId, play = false)
-                action()
+                if (isBookLoaded()) action()
             }
+        }
+    }
+
+    /** Suspend variant of [withBook] for actions that also talk to the database. */
+    private fun withBookSuspend(action: suspend () -> Unit) {
+        viewModelScope.launch {
+            if (!isBookLoaded()) {
+                controller.open(bookId, play = false)
+            }
+            if (isBookLoaded()) action()
         }
     }
 
@@ -119,19 +129,21 @@ class AudioPlayerViewModel(
 
     // ------------------------------------------------------------------ Sleep timer
 
-    fun startSleepTimer(minutes: Int) = controller.startSleepTimer(minutes)
-    fun startSleepAtChapterEnd() = controller.startSleepAtChapterEnd()
-    fun cancelSleepTimer() = controller.cancelSleepTimer()
+    fun startSleepTimer(minutes: Int) = withBook { controller.startSleepTimer(minutes) }
+    fun startSleepAtChapterEnd() = withBook { controller.startSleepAtChapterEnd() }
+    fun cancelSleepTimer() = withBook { controller.cancelSleepTimer() }
 
     // ------------------------------------------------------------------ Bookmarks
 
-    fun addBookmarkHere(note: String) {
-        controller.addBookmarkHere(note)
-        say("Bookmark saved")
+    fun addBookmarkHere(note: String) = withBook {
+        if (controller.addBookmarkHere(note)) {
+            say("Bookmark saved")
+        }
     }
 
-    fun openBookmark(bookmark: AudioBookmarkEntity) =
+    fun openBookmark(bookmark: AudioBookmarkEntity) = withBook {
         controller.seekToFilePosition(bookmark.fileIndex, bookmark.positionMs)
+    }
 
     fun editBookmarkNote(bookmarkId: String, note: String) {
         viewModelScope.launch { repository.updateBookmarkNote(bookmarkId, note) }
@@ -143,7 +155,9 @@ class AudioPlayerViewModel(
 
     fun bookmarkToChapter(bookmarkId: String) {
         viewModelScope.launch {
-            val title = "Chapter ${chapters.value.size + 1}"
+            val bookmark = bookmarks.value.firstOrNull { it.id == bookmarkId }
+                ?: repository.getBookmarks(bookId).firstOrNull { it.id == bookmarkId }
+            val title = bookmark?.note?.trim().orEmpty().ifBlank { "Chapter ${chapters.value.size + 1}" }
             val made = repository.bookmarkToChapter(bookmarkId, title)
             say(if (made) "Chapter added" else "Too close to the edge of another chapter")
         }
@@ -151,11 +165,9 @@ class AudioPlayerViewModel(
 
     // ------------------------------------------------------------------ Chapters
 
-    fun addChapterHere(title: String) {
-        viewModelScope.launch {
-            val made = controller.addChapterHere(title)
-            say(if (made) "Chapter added" else "Too close to the edge of another chapter")
-        }
+    fun addChapterHere(title: String) = withBookSuspend {
+        val made = controller.addChapterHere(title)
+        say(if (made) "Chapter added" else "Too close to the edge of another chapter")
     }
 
     fun renameChapter(chapterId: String, title: String) {
@@ -178,22 +190,23 @@ class AudioPlayerViewModel(
         }
     }
 
-    fun restartBook() {
-        viewModelScope.launch {
-            repository.restart(bookId)
-            controller.seekToFilePosition(0, 0L)
-            say("Back at the start")
-        }
+    fun restartBook() = withBookSuspend {
+        repository.restart(bookId)
+        controller.resetCurrentBookToStart(bookId)
+        say("Back at the start")
     }
 
     /**
      * Points the file that could not be played at a new location the user picked (Re-link).
-     * Android's read permission for the new file is kept so it still works after a restart.
+     * Android's read permission for the new file is kept so it still works after a restart,
+     * and the replaced file's individual permission is released when no other book uses it.
      */
-    fun relinkMissingFile(newUri: Uri) {
+    fun relinkMissingFile(newUri: Uri, targetFileIndex: Int = player.value.fileIndex) {
         viewModelScope.launch {
-            val fileIndex = player.value.fileIndex
-            val file = repository.getFiles(bookId).firstOrNull { it.orderIndex == fileIndex } ?: return@launch
+            val currentBook = repository.getBook(bookId)
+            val file = repository.getFiles(bookId).firstOrNull { it.orderIndex == targetFileIndex } ?: return@launch
+            val oldUri = file.uri
+            val newUriStr = newUri.toString()
             val size = withContext(Dispatchers.IO) {
                 try {
                     appContext.contentResolver.takePersistableUriPermission(
@@ -204,7 +217,26 @@ class AudioPlayerViewModel(
                 }
                 AudioFileReader(appContext).queryInfo(newUri).sizeBytes
             }
-            repository.relinkFile(file.id, newUri.toString(), size)
+            repository.relinkFile(file.id, newUriStr, size)
+
+            if (currentBook?.sourceUri == null && oldUri != newUriStr) {
+                withContext(Dispatchers.IO) {
+                    val stillUsed = repository.getAllBooks().any { other ->
+                        other.sourceUri == oldUri ||
+                            repository.getFiles(other.id).any { it.uri == oldUri }
+                    }
+                    if (!stillUsed) {
+                        try {
+                            appContext.contentResolver.releasePersistableUriPermission(
+                                Uri.parse(oldUri), Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                        } catch (_: Exception) {
+                            // Permission was already gone or not persisted.
+                        }
+                    }
+                }
+            }
+
             controller.reload()
             say("File re-linked")
         }

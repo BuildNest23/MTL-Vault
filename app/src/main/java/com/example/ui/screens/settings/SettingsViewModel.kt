@@ -6,34 +6,35 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio.AudioPlayerController
+import com.example.data.CoverStorage
 import com.example.data.model.ReaderSettings
 import com.example.data.preferences.SettingsDataStore
 import com.example.data.repository.AudioRepository
 import com.example.data.repository.NovelRepository
+import com.example.logging.AppLogger
+import com.example.tts.TtsManager
+import com.example.tts.VoiceCastStore
+import com.example.ui.components.NovelCoverCache
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.MattePalette
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import com.example.data.CoverStorage
-import com.example.tts.TtsManager
-import com.example.tts.VoiceCastStore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-import com.example.logging.AppLogger
 
 sealed class SettingsEvent {
     data class ShowToast(val message: String) : SettingsEvent()
@@ -49,7 +50,8 @@ class SettingsViewModel(
     private val repository: NovelRepository,
     private val settingsDataStore: SettingsDataStore,
     private val ttsManager: TtsManager? = null,
-    private val audioRepository: AudioRepository? = null
+    private val audioRepository: AudioRepository? = null,
+    private val audioController: AudioPlayerController? = null
 ) : ViewModel() {
 
     val settings: StateFlow<ReaderSettings> = settingsDataStore.settingsFlow
@@ -91,8 +93,11 @@ class SettingsViewModel(
     private val _apiTestStatus = MutableStateFlow(ApiTestStatus())
     val apiTestStatus: StateFlow<ApiTestStatus> = _apiTestStatus.asStateFlow()
 
-    private val _events = MutableSharedFlow<SettingsEvent>()
-    val events: SharedFlow<SettingsEvent> = _events.asSharedFlow()
+    private val _isBackupBusy = MutableStateFlow(false)
+    val isBackupBusy: StateFlow<Boolean> = _isBackupBusy.asStateFlow()
+
+    private val _events = Channel<SettingsEvent>(Channel.BUFFERED)
+    val events: Flow<SettingsEvent> = _events.receiveAsFlow()
 
     fun refreshLogSize(context: Context) {
         val appContext = context.applicationContext
@@ -242,12 +247,12 @@ class SettingsViewModel(
             result.fold(
                 onSuccess = { summary ->
                     _apiTestStatus.value = ApiTestStatus(testing = false, success = true, message = summary)
-                    _events.emit(SettingsEvent.ShowToast("Online voice test succeeded!"))
+                    _events.send(SettingsEvent.ShowToast("Online voice test succeeded!"))
                 },
                 onFailure = { err ->
                     val errMsg = err.message?.take(180) ?: "Connection failed."
                     _apiTestStatus.value = ApiTestStatus(testing = false, success = false, message = errMsg)
-                    _events.emit(SettingsEvent.ShowToast("Voice test failed: $errMsg"))
+                    _events.send(SettingsEvent.ShowToast("Voice test failed: $errMsg"))
                 }
             )
         }
@@ -266,7 +271,7 @@ class SettingsViewModel(
     fun updateReplacementsEnabled(enabled: Boolean) {
         viewModelScope.launch {
             settingsDataStore.updateReplacementsEnabled(enabled)
-            _events.emit(SettingsEvent.ShowToast(if (enabled) "Replacements enabled." else "Replacements disabled."))
+            _events.send(SettingsEvent.ShowToast(if (enabled) "Replacements enabled." else "Replacements disabled."))
         }
     }
 
@@ -279,19 +284,27 @@ class SettingsViewModel(
     }
 
     fun exportBackup(context: Context) {
+        if (_isBackupBusy.value) return
+        val appContext = context.applicationContext
+        _isBackupBusy.value = true
         viewModelScope.launch {
             val startTime = System.currentTimeMillis()
             AppLogger.i("Backup", "exportBackup started")
             try {
                 val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-                val coversDir = File(context.filesDir, "covers")
+                val coversDir = File(appContext.filesDir, "covers")
                 val file = withContext(Dispatchers.IO) {
-                    val dir = File(context.cacheDir, "exports")
+                    val dir = File(appContext.cacheDir, "exports")
                     if (!dir.exists()) dir.mkdirs()
                     val f = File(dir, "mtl_vault_backup_$dateStr.json")
+                    val voiceCasts = VoiceCastStore.exportAllProviders(appContext)
                     // Written straight to the file, one novel at a time, so big libraries fit in memory
                     f.outputStream().buffered().use { out ->
-                        repository.writeBackup(out) { coverUri -> readOwnCover(coversDir, coverUri) }
+                        repository.writeBackup(
+                            out = out,
+                            readCover = { coverUri -> readOwnCover(coversDir, coverUri) },
+                            voiceCasts = voiceCasts
+                        )
                     }
                     f
                 }
@@ -309,39 +322,67 @@ class SettingsViewModel(
                 context.startActivity(chooser)
                 val duration = System.currentTimeMillis() - startTime
                 AppLogger.i("Backup", "exportBackup completed in ${duration}ms, size=${file.length()} bytes")
-                _events.emit(SettingsEvent.ShowToast("Backup generated."))
+                _events.send(SettingsEvent.ShowToast("Backup generated."))
             } catch (e: Exception) {
                 AppLogger.e("Backup", "exportBackup failed", e)
-                _events.emit(SettingsEvent.ShowToast("Export failed: ${e.localizedMessage}"))
+                _events.send(SettingsEvent.ShowToast("Export failed: ${e.localizedMessage}"))
+            } finally {
+                _isBackupBusy.value = false
             }
         }
     }
 
     fun importBackup(context: Context, uri: Uri) {
+        if (_isBackupBusy.value) return
+        val appContext = context.applicationContext
+        _isBackupBusy.value = true
         viewModelScope.launch {
             val startTime = System.currentTimeMillis()
             AppLogger.i("Backup", "importBackup started with uri=$uri")
+            val coversDir = File(appContext.filesDir, "covers")
+            val existingCovers = withContext(Dispatchers.IO) {
+                coversDir.listFiles()?.toSet().orEmpty()
+            }
+            val newlyWrittenCovers = mutableListOf<File>()
             try {
-                val coversDir = File(context.filesDir, "covers")
-                val input = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri) }
+                ttsManager?.stop()
+                val input = withContext(Dispatchers.IO) { appContext.contentResolver.openInputStream(uri) }
                 if (input == null) {
                     AppLogger.w("Backup", "importBackup failed: could not open the backup file")
-                    _events.emit(SettingsEvent.ShowToast("Couldn't open the backup file."))
+                    _events.send(SettingsEvent.ShowToast("Couldn't open the backup file."))
                     return@launch
                 }
                 input.use { stream ->
-                    repository.restoreFromBackup(stream) { novelId, bytes -> saveRestoredCover(coversDir, novelId, bytes) }
+                    repository.restoreFromBackup(
+                        input = stream,
+                        saveCover = { novelId, bytes ->
+                            saveRestoredCover(coversDir, novelId, bytes, newlyWrittenCovers)
+                        },
+                        onVoiceCasts = { casts ->
+                            VoiceCastStore.restoreAllProviders(appContext, casts)
+                        }
+                    )
                 }
                 withContext(Dispatchers.IO) {
+                    val newSet = newlyWrittenCovers.toSet()
+                    existingCovers.forEach { oldFile ->
+                        if (oldFile !in newSet) oldFile.delete()
+                    }
                     repository.pruneOrphanedStats()
                     audioRepository?.pruneOrphanedListeningStats()
                 }
+                NovelCoverCache.clear()
                 val duration = System.currentTimeMillis() - startTime
                 AppLogger.i("Backup", "importBackup completed successfully in ${duration}ms")
-                _events.emit(SettingsEvent.ShowToast("Backup restored successfully!"))
+                _events.send(SettingsEvent.ShowToast("Backup restored successfully!"))
             } catch (e: Exception) {
+                withContext(Dispatchers.IO) {
+                    newlyWrittenCovers.forEach { it.delete() }
+                }
                 AppLogger.e("Backup", "importBackup failed", e)
-                _events.emit(SettingsEvent.ShowToast("Import failed: ${e.localizedMessage}"))
+                _events.send(SettingsEvent.ShowToast("Import failed: ${e.localizedMessage}"))
+            } finally {
+                _isBackupBusy.value = false
             }
         }
     }
@@ -361,12 +402,18 @@ class SettingsViewModel(
     }
 
     /** Saves a cover picture found inside a backup into the covers folder and returns its address. */
-    private fun saveRestoredCover(coversDir: File, novelId: String, bytes: ByteArray): String? {
+    private fun saveRestoredCover(
+        coversDir: File,
+        novelId: String,
+        bytes: ByteArray,
+        writtenFiles: MutableList<File>
+    ): String? {
         return try {
             coversDir.mkdirs()
             val safeId = novelId.replace(Regex("[^A-Za-z0-9_-]"), "_")
-            val file = File(coversDir, "${safeId}_${System.currentTimeMillis()}.jpg")
+            val file = File(coversDir, "${safeId}_${System.currentTimeMillis()}_${writtenFiles.size}.jpg")
             file.writeBytes(bytes)
+            writtenFiles.add(file)
             Uri.fromFile(file).toString()
         } catch (e: Exception) {
             null
@@ -395,7 +442,7 @@ class SettingsViewModel(
                 AppLogger.i("Diagnostics", "Share log intent launched")
             } catch (e: Exception) {
                 AppLogger.e("Diagnostics", "Failed to share log", e)
-                _events.emit(SettingsEvent.ShowToast("Failed to share log: ${e.localizedMessage}"))
+                _events.send(SettingsEvent.ShowToast("Failed to share log: ${e.localizedMessage}"))
             }
         }
     }
@@ -412,10 +459,10 @@ class SettingsViewModel(
                     }
                 }
                 AppLogger.i("Diagnostics", "Diagnostic log saved successfully")
-                _events.emit(SettingsEvent.ShowToast("Log saved successfully."))
+                _events.send(SettingsEvent.ShowToast("Log saved successfully."))
             } catch (e: Exception) {
                 AppLogger.e("Diagnostics", "Failed to save log to URI", e)
-                _events.emit(SettingsEvent.ShowToast("Failed to save log: ${e.localizedMessage}"))
+                _events.send(SettingsEvent.ShowToast("Failed to save log: ${e.localizedMessage}"))
             }
         }
     }
@@ -430,9 +477,9 @@ class SettingsViewModel(
                 AppLogger.getFormattedLogSize(appContext)
             }
             if (cleared) {
-                _events.emit(SettingsEvent.ShowToast("Diagnostic logs cleared."))
+                _events.send(SettingsEvent.ShowToast("Diagnostic logs cleared."))
             } else {
-                _events.emit(SettingsEvent.ShowToast("Failed to clear logs."))
+                _events.send(SettingsEvent.ShowToast("Failed to clear logs."))
             }
         }
     }
@@ -442,15 +489,18 @@ class SettingsViewModel(
         viewModelScope.launch {
             AppLogger.w("Settings", "resetAllData initiated by user")
             ttsManager?.stop()
+            audioController?.closeAndWait()
             repository.resetAllData()
+            audioRepository?.deleteAllData()
             if (appContext != null) {
                 withContext(Dispatchers.IO) {
                     CoverStorage.deleteAllCovers(appContext)
                     VoiceCastStore.clearAllProviders(appContext)
                 }
             }
+            NovelCoverCache.clear()
             AppLogger.i("Settings", "resetAllData finished")
-            _events.emit(SettingsEvent.ShowToast("All data erased and reset."))
+            _events.send(SettingsEvent.ShowToast("All data erased and reset."))
         }
     }
 }

@@ -75,7 +75,11 @@ class EdgeSpeaker(
      * changing the speed never downloads anything again.
      */
     private val customSynth: (suspend (text: String, voice: String) -> ByteArray)? = null,
-    private val customClose: (() -> Unit)? = null
+    private val customClose: (() -> Unit)? = null,
+    /** Extra scope key (e.g., model + server URL) hashed into cache filenames so config changes invalidate hits. */
+    private val cacheScopeKey: () -> String = { "" },
+    /** Max concurrent background prefetch downloads. Lower for rate-limited APIs like Gemini. */
+    private val maxParallel: Int = QUEUE_PARALLEL
 ) {
 
     interface Callback {
@@ -84,7 +88,19 @@ class EdgeSpeaker(
         fun onError(id: String, message: String)
     }
 
-    private data class Params(val voice: String, val rate: String, val pitch: String)
+    private data class Params(val voice: String, val rate: String, val pitch: String, val scope: String = "")
+
+    private data class QueueCacheEntry(
+        val chapterKey: String,
+        val params: Params,
+        val textsIdentity: Int,
+        val textsSize: Int,
+        val voicesHash: Int,
+        val speakable: List<String>,
+        val files: List<File>,
+        val itemParams: List<Params>,
+        val speakableIndexBefore: IntArray
+    )
 
     private val appContext = context.applicationContext
     private val client: EdgeTtsClient? = if (customSynth == null) EdgeTtsClient() else null
@@ -95,8 +111,12 @@ class EdgeSpeaker(
     private val inFlight = HashMap<String, Deferred<File>>()
 
     private val generation = AtomicInteger(0)
+    private val cacheGeneration = AtomicInteger(0)
     private var job: Job? = null
     private var player: MediaPlayer? = null
+
+    @Volatile private var liveRate = 1.0f
+    @Volatile private var livePitch = 1.0f
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -121,6 +141,7 @@ class EdgeSpeaker(
     private var queueParams: Params? = null
     private val trackedFiles = HashSet<String>()
     private var pendingCleanup = false
+    @Volatile private var queueCache: QueueCacheEntry? = null
 
     /** When true, the full-chapter download only runs on an unmetered network (Wi-Fi). */
     @Volatile
@@ -145,9 +166,26 @@ class EdgeSpeaker(
         ioScope.launch { pruneCache() }
     }
 
+    private fun cancelInFlight() {
+        val toCancel = synchronized(inFlight) {
+            ArrayList(inFlight.values).also { inFlight.clear() }
+        }
+        for (d in toCancel) {
+            d.cancel()
+        }
+    }
+
+    private fun effectiveSpeed(rate: Float): Float =
+        if (customSynth != null) rate.coerceIn(0.5f, 2.5f) else if (rate > 2f) rate / 2f else 1f
+
+    private fun effectivePitch(pitch: Float): Float =
+        if (customSynth != null) pitch.coerceIn(0.5f, 2.0f) else 1f
+
     /** Speaks [text]. Anything that is currently playing is stopped first. */
     fun speak(id: String, text: String, voice: String, rate: Float, pitch: Float, callback: Callback) {
         val gen = generation.incrementAndGet()
+        liveRate = rate
+        livePitch = pitch
         runOnMain {
             if (gen != generation.get()) return@runOnMain
             stopPlaybackOnMain()
@@ -158,9 +196,7 @@ class EdgeSpeaker(
                 return@runOnMain
             }
 
-            val params = Params(voice, rateString(rate), pitchString(pitch))
-            val extraSpeed = if (customSynth != null) rate.coerceIn(0.5f, 2.5f) else if (rate > 2f) rate / 2f else 1f
-            val extraPitch = if (customSynth != null) pitch.coerceIn(0.5f, 2.0f) else 1f
+            val params = Params(voice, rateString(rate), pitchString(pitch), cacheScopeKey())
 
             // If this sentence was pre-warmed, take its ready player right now (before anything else
             // can replace it).
@@ -172,7 +208,9 @@ class EdgeSpeaker(
                     if (gen != generation.get()) return@launch
                     val handedOver = warm
                     warm = null
-                    play(file, id, gen, extraSpeed, extraPitch, callback, handedOver)
+                    val currentSpeed = effectiveSpeed(liveRate)
+                    val currentPitch = effectivePitch(livePitch)
+                    play(file, id, gen, currentSpeed, currentPitch, callback, handedOver)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -207,28 +245,71 @@ class EdgeSpeaker(
         voices: List<String>? = null
     ) {
         runOnMain {
-            val params = Params(voice, rateString(rate), pitchString(pitch))
+            val scope = cacheScopeKey()
+            // For multi-speaker chapters, keep a stable marker in queueParams so speaker changes
+            // between paragraphs don't trigger manifest thrashing or cache cleanup.
+            val queueVoiceKey = if (voices != null) "multi" else voice
+            val params = Params(queueVoiceKey, rateString(rate), pitchString(pitch), scope)
             if (chapterKey != queueChapter) suspendedChapter = null
-            if (chapterKey != queueChapter || params != queueParams) {
+            val chapterOrParamsChanged = chapterKey != queueChapter || params != queueParams
+            if (chapterOrParamsChanged) {
                 synchronized(trackedFiles) { pendingCleanup = true }
+                cancelInFlight()
+                queueCache = null
             }
             queueChapter = chapterKey
             queueParams = params
             val clearedByUser = chapterKey == suspendedChapter
             queueJob?.cancel()
             queueJob = ioScope.launch {
-                val speakable = ArrayList<String>(texts.size)
-                val files = ArrayList<File>(texts.size)
-                val itemParams = ArrayList<Params>(texts.size)
-                var startSpeakable = 0
-                for ((i, t) in texts.withIndex()) {
-                    if (t.none { it.isLetterOrDigit() }) continue
-                    if (i < startIndex) startSpeakable++
-                    val p = if (voices != null && i < voices.size) params.copy(voice = voices[i]) else params
-                    speakable.add(t)
-                    itemParams.add(p)
-                    files.add(cacheFile(t, p))
+                val textsHash = texts.hashCode()
+                val voicesHash = voices?.hashCode() ?: 0
+                val cached = queueCache
+                val entry = if (
+                    cached != null &&
+                    cached.chapterKey == chapterKey &&
+                    cached.params == params &&
+                    cached.textsSize == texts.size &&
+                    cached.textsIdentity == textsHash &&
+                    cached.voicesHash == voicesHash
+                ) {
+                    cached
+                } else {
+                    val speakable = ArrayList<String>(texts.size)
+                    val files = ArrayList<File>(texts.size)
+                    val itemParams = ArrayList<Params>(texts.size)
+                    val prefixCounts = IntArray(texts.size + 1)
+                    var count = 0
+                    for ((i, t) in texts.withIndex()) {
+                        prefixCounts[i] = count
+                        if (t.none { it.isLetterOrDigit() }) continue
+                        val itemVoice = if (voices != null && i < voices.size) voices[i] else voice
+                        val p = Params(itemVoice, params.rate, params.pitch, scope)
+                        speakable.add(t)
+                        itemParams.add(p)
+                        files.add(cacheFile(t, p))
+                        count++
+                    }
+                    prefixCounts[texts.size] = count
+                    QueueCacheEntry(
+                        chapterKey = chapterKey,
+                        params = params,
+                        textsIdentity = textsHash,
+                        textsSize = texts.size,
+                        voicesHash = voicesHash,
+                        speakable = speakable,
+                        files = files,
+                        itemParams = itemParams,
+                        speakableIndexBefore = prefixCounts
+                    ).also { queueCache = it }
                 }
+
+                val speakable = entry.speakable
+                val files = entry.files
+                val itemParams = entry.itemParams
+                val clampedStart = startIndex.coerceIn(0, texts.size)
+                val startSpeakable = entry.speakableIndexBefore[clampedStart]
+
                 val names = HashSet<String>(files.size * 2)
                 for (f in files) names.add(f.name)
                 synchronized(trackedFiles) {
@@ -267,11 +348,14 @@ class EdgeSpeaker(
         runOnMain {
             queueJob?.cancel()
             queueJob = null
+            progressJob?.cancel()
+            progressJob = null
+            cancelInFlight()
         }
     }
 
     private suspend fun runQueue(texts: List<String>, files: List<File>, params: List<Params>, from: Int, to: Int) {
-        val gate = Semaphore(QUEUE_PARALLEL)
+        val gate = Semaphore(maxParallel.coerceAtLeast(1))
         val failures = AtomicInteger(0)
         coroutineScope {
             for (i in from until to) {
@@ -365,10 +449,14 @@ class EdgeSpeaker(
             val key = queueChapter
             val params = queueParams
             suspendedChapter = key
+            cacheGeneration.incrementAndGet()
             queueJob?.cancel()
             queueJob = null
+            progressJob?.cancel()
+            progressJob = null
             warmJob?.cancel()
             warmJob = null
+            cancelInFlight()
             discardStandby()
             ioScope.launch {
                 synchronized(trackedFiles) {
@@ -388,9 +476,9 @@ class EdgeSpeaker(
             val lines = manifestFile.readLines()
             if (lines.size < 2) return
             val bits = lines[1].split("|")
-            if (bits.size != 3) return
+            if (bits.size < 3) return
             queueChapter = lines[0]
-            queueParams = Params(bits[0], bits[1], bits[2])
+            queueParams = Params(bits[0], bits[1], bits[2], bits.getOrElse(3) { "" })
             synchronized(trackedFiles) {
                 for (i in 2 until lines.size) {
                     if (lines[i].isNotBlank()) trackedFiles.add(lines[i].trim())
@@ -407,7 +495,8 @@ class EdgeSpeaker(
             val tmp = File(cacheDir, "chapter.manifest.tmp")
             val sb = StringBuilder()
             sb.append(chapterKey).append('\n')
-            sb.append(params.voice).append('|').append(params.rate).append('|').append(params.pitch).append('\n')
+            sb.append(params.voice).append('|').append(params.rate).append('|').append(params.pitch)
+                .append('|').append(params.scope).append('\n')
             for (name in trackedFiles) sb.append(name).append('\n')
             tmp.writeText(sb.toString())
             if (!tmp.renameTo(manifestFile)) {
@@ -423,7 +512,7 @@ class EdgeSpeaker(
     fun warmNext(text: String, voice: String, rate: Float, pitch: Float) {
         if (text.none { it.isLetterOrDigit() }) return
         runOnMain {
-            warmUp(text, Params(voice, rateString(rate), pitchString(pitch)))
+            warmUp(text, Params(voice, rateString(rate), pitchString(pitch), cacheScopeKey()))
         }
     }
 
@@ -446,11 +535,13 @@ class EdgeSpeaker(
                     mp.setDataSource(file.absolutePath)
                     mp.setOnPreparedListener { p -> if (standby === p) standbyReady = true }
                     mp.setOnErrorListener { p, _, _ ->
+                        file.delete()
                         if (standby === p) discardStandby() else releasePlayer(p)
                         true
                     }
                     mp.prepareAsync()
                 } catch (e: Exception) {
+                    file.delete()
                     discardStandby()
                 }
             } catch (e: CancellationException) {
@@ -499,15 +590,17 @@ class EdgeSpeaker(
 
     /** Applies updated speed/pitch immediately to the currently playing sentence when supported. */
     fun updatePlaybackParams(rate: Float, pitch: Float) {
-        val speed = if (customSynth != null) rate.coerceIn(0.5f, 2.5f) else if (rate > 2f) rate / 2f else 1f
-        val effectivePitch = if (customSynth != null) pitch.coerceIn(0.5f, 2.0f) else 1f
+        liveRate = rate
+        livePitch = pitch
+        val speed = effectiveSpeed(rate)
+        val pitchVal = effectivePitch(pitch)
         runOnMain {
             val mp = player ?: return@runOnMain
             try {
                 if (mp.isPlaying) {
                     val params = mp.playbackParams
                     params.speed = speed
-                    params.pitch = effectivePitch
+                    params.pitch = pitchVal
                     mp.playbackParams = params
                 }
             } catch (_: Exception) {
@@ -524,6 +617,7 @@ class EdgeSpeaker(
 
     fun release() {
         generation.incrementAndGet()
+        cacheGeneration.incrementAndGet()
         runOnMain {
             stopPlaybackOnMain()
             warmJob?.cancel()
@@ -532,6 +626,7 @@ class EdgeSpeaker(
             queueJob = null
             progressJob?.cancel()
             progressJob = null
+            cancelInFlight()
             discardStandby()
             mainScope.cancel()
             ioScope.cancel()
@@ -554,6 +649,7 @@ class EdgeSpeaker(
     private fun startSynthesis(text: String, params: Params): Deferred<File> {
         val file = cacheFile(text, params)
         val key = file.name
+        val startCacheGen = cacheGeneration.get()
         return synchronized(inFlight) {
             val existing = inFlight[key]
             if (existing != null && existing.isActive) {
@@ -567,6 +663,10 @@ class EdgeSpeaker(
                             } else {
                                 val bytes = customSynth?.invoke(text, params.voice)
                                     ?: client!!.synthesize(text, params.voice, params.rate, params.pitch)
+                                if (cacheGeneration.get() != startCacheGen) {
+                                    throw CancellationException("Cache cleared during synthesis")
+                                }
+                                cacheDir.mkdirs()
                                 val tmp = File(cacheDir, "$key.tmp")
                                 tmp.writeBytes(bytes)
                                 if (!tmp.renameTo(file)) {
@@ -587,7 +687,11 @@ class EdgeSpeaker(
     }
 
     private fun cacheFile(text: String, params: Params): File {
-        val raw = params.voice + "|" + params.rate + "|" + params.pitch + "|" + text
+        val raw = if (params.scope.isNotEmpty()) {
+            params.scope + "|" + params.voice + "|" + params.rate + "|" + params.pitch + "|" + text
+        } else {
+            params.voice + "|" + params.rate + "|" + params.pitch + "|" + text
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         val digits = "0123456789abcdef"
         val hex = StringBuilder(digest.size * 2 + 4)
@@ -620,19 +724,28 @@ class EdgeSpeaker(
     }
 
     /** Deletes all downloaded sentence audio. */
-    fun clearCache() {
+    fun clearCache(suspendChapter: Boolean = true) {
         runOnMain {
-            suspendedChapter = queueChapter
+            if (suspendChapter) suspendedChapter = queueChapter
+            cacheGeneration.incrementAndGet()
+            queueCache = null
             queueJob?.cancel()
             queueJob = null
+            progressJob?.cancel()
+            progressJob = null
             warmJob?.cancel()
             warmJob = null
+            cancelInFlight()
             discardStandby()
+            progressFiles = emptyList()
+            progressStart = 0
+            progressStalled = false
+            progressWaitingForWifi = false
+            progressSink?.value = EdgeProgress()
             ioScope.launch {
                 try {
                     synchronized(trackedFiles) { trackedFiles.clear() }
                     cacheDir.listFiles()?.forEach { it.delete() }
-                    publishProgress()
                 } catch (e: Exception) {
                     // ignore
                 }
@@ -679,11 +792,13 @@ class EdgeSpeaker(
                     finish()
                 } else {
                     prepared.start()
-                    if (speed != 1f || pitch != 1f) {
+                    val activeSpeed = effectiveSpeed(liveRate)
+                    val activePitch = effectivePitch(livePitch)
+                    if (activeSpeed != 1f || activePitch != 1f) {
                         try {
                             val params = prepared.playbackParams
-                            if (speed != 1f) params.speed = speed
-                            if (pitch != 1f) params.pitch = pitch
+                            if (activeSpeed != 1f) params.speed = activeSpeed
+                            if (activePitch != 1f) params.pitch = activePitch
                             prepared.playbackParams = params
                         } catch (e: Exception) {
                             // Player-side speed/pitch above hardware limits is optional; play normally.
@@ -700,6 +815,8 @@ class EdgeSpeaker(
                 }
                 mp.setOnErrorListener { _, what, extra ->
                     finish()
+                    // Remove corrupt cached file so replays re-download instead of failing permanently.
+                    file.delete()
                     if (gen == generation.get()) callback.onError(id, "Audio playback error ($what/$extra)")
                     true
                 }

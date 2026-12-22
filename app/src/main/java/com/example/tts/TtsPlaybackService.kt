@@ -17,6 +17,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.MtlVaultApplication
@@ -38,6 +39,34 @@ class TtsPlaybackService : Service() {
     @Volatile
     private var latestHighlight = com.example.tts.TtsHighlightState()
     private var mediaSession: MediaSession? = null
+    private var isInForeground = false
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MtlVault:TtsPlayback")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                wakeLock?.acquire(6L * 60L * 60L * 1000L) // safety timeout: 6 hours
+            }
+        } catch (_: Exception) {
+            // best effort
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+            // best effort
+        }
+    }
 
     private var isBecomingNoisyRegistered = false
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
@@ -176,6 +205,7 @@ class TtsPlaybackService : Service() {
 
         when (intent?.action) {
             ACTION_START -> {
+                mediaSession?.isActive = true
                 val info = ttsManager?.playbackInfo?.value ?: TtsPlaybackInfo()
                 updateMediaSessionState(info)
                 val notification = buildNotification(info)
@@ -225,9 +255,18 @@ class TtsPlaybackService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isInForeground = true
             com.example.logging.AppLogger.d("TtsPlaybackService", "startForegroundCompat succeeded")
         } catch (e: Exception) {
             com.example.logging.AppLogger.e("TtsPlaybackService", "startForegroundCompat failed", e)
+        }
+    }
+
+    private fun postOrStartForeground(info: TtsPlaybackInfo) {
+        if (!isInForeground) {
+            startForegroundCompat(buildNotification(info))
+        } else {
+            updateNotification(info)
         }
     }
 
@@ -242,32 +281,39 @@ class TtsPlaybackService : Service() {
                     val info = ttsManager.playbackInfo.value
                     if (info.state == TtsState.PLAYING && h.paragraphIndex == info.currentChunkIndex) {
                         updateMediaSessionState(info)
-                        startForegroundCompat(buildNotification(info))
+                        if (mediaSession == null) {
+                            updateNotification(info)
+                        }
                     }
                 }
             }
             ttsManager.playbackInfo.collectLatest { info ->
-                updateMediaSessionState(info)
                 when (info.state) {
                     TtsState.PLAYING -> {
+                        mediaSession?.isActive = true
+                        updateMediaSessionState(info)
                         registerBecomingNoisy()
-                        val notif = buildNotification(info)
-                        startForegroundCompat(notif)
+                        acquireWakeLock()
+                        postOrStartForeground(info)
                     }
                     TtsState.PAUSED, TtsState.ERROR -> {
+                        mediaSession?.isActive = true
+                        updateMediaSessionState(info)
                         unregisterBecomingNoisy()
+                        releaseWakeLock()
                         // While PAUSED (or on TTS error), keep service in foreground and MediaSession active.
                         // Do not detach and do not stopSelf(). Update notification with Play button.
-                        val notif = buildNotification(info)
-                        startForegroundCompat(notif)
+                        postOrStartForeground(info)
                     }
                     TtsState.IDLE -> {
+                        updateMediaSessionState(info)
                         unregisterBecomingNoisy()
+                        releaseWakeLock()
                         stopForegroundNotification()
                         stopSelf()
                     }
                     else -> {
-                        // INITIALIZING or other states
+                        updateMediaSessionState(info)
                     }
                 }
             }
@@ -286,6 +332,7 @@ class TtsPlaybackService : Service() {
         val state = when (info.state) {
             TtsState.PLAYING -> PlaybackState.STATE_PLAYING
             TtsState.PAUSED -> PlaybackState.STATE_PAUSED
+            TtsState.ERROR -> PlaybackState.STATE_ERROR
             TtsState.IDLE -> PlaybackState.STATE_STOPPED
             else -> PlaybackState.STATE_NONE
         }
@@ -322,11 +369,14 @@ class TtsPlaybackService : Service() {
                 (barMs / speakMs * 0.85f).coerceIn(0.05f, 5f)
             } else 0.0f
         } else 0.0f
-        val playbackState = PlaybackState.Builder()
+        val stateBuilder = PlaybackState.Builder()
             .setActions(actions)
             .addCustomAction(customCloseAction)
             .setState(state, positionMs, speed)
-            .build()
+        if (info.state == TtsState.ERROR) {
+            stateBuilder.setErrorMessage(info.errorMessage ?: "TTS error")
+        }
+        val playbackState = stateBuilder.build()
 
         session.setPlaybackState(playbackState)
 
@@ -519,6 +569,7 @@ class TtsPlaybackService : Service() {
     }
 
     private fun stopForegroundNotification() {
+        isInForeground = false
         mediaSession?.isActive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -533,6 +584,7 @@ class TtsPlaybackService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         unregisterBecomingNoisy()
+        releaseWakeLock()
         observerJob?.cancel()
         serviceScope.cancel()
         stopForegroundNotification()

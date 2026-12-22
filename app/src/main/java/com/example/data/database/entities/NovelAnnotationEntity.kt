@@ -24,7 +24,8 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["novelId"]),
         Index(value = ["chapterId"]),
-        Index(value = ["novelId", "chapterId", "paragraphIndex"])
+        Index(value = ["novelId", "chapterId", "paragraphIndex"]),
+        Index(value = ["novelId", "createdAt"])
     ]
 )
 data class NovelAnnotationEntity(

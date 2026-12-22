@@ -86,7 +86,6 @@ fun MtlBottomBar(
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
         )
         NavigationBar(
-            modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars),
             containerColor = MaterialTheme.colorScheme.surface,
             tonalElevation = 0.dp
         ) {

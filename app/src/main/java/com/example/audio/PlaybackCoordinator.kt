@@ -180,25 +180,37 @@ class PlaybackCoordinator(
         initialValue = NowPlayingState()
     )
 
+    private fun isAudioActive(state: AudioPlayerUiState = audioController.state.value): Boolean =
+        state.isPlaying || state.status == PlaybackStatus.LOADING
+
+    private fun isTtsActive(info: TtsPlaybackInfo = ttsManager.playbackInfo.value): Boolean =
+        info.state == TtsState.PLAYING || info.state == TtsState.INITIALIZING
+
+    private fun pauseOrStopActiveTts() {
+        when (ttsManager.playbackInfo.value.state) {
+            TtsState.PLAYING -> ttsManager.pause()
+            TtsState.INITIALIZING -> ttsManager.stop()
+            else -> Unit
+        }
+    }
+
     init {
-        // Enforce mutual exclusion: starting Audiobook playback pauses TTS.
+        // Enforce mutual exclusion: starting (or loading) Audiobook playback pauses/stops TTS.
         scope.launch {
             audioController.state
-                .map { it.isPlaying to it.hasBook }
+                .map { isAudioActive(it) to it.hasBook }
                 .distinctUntilChanged()
-                .collect { (audioPlaying, hasBook) ->
-                    if (audioPlaying) {
+                .collect { (audioActive, hasBook) ->
+                    if (audioActive) {
                         lastActiveSource.value = NowPlayingSource.AUDIOBOOK
-                        if (ttsManager.isPlaying()) {
-                            ttsManager.pause()
-                        }
-                    } else if (hasBook && !ttsManager.isPlaying() && lastActiveSource.value == NowPlayingSource.NONE) {
+                        pauseOrStopActiveTts()
+                    } else if (hasBook && !isTtsActive() && lastActiveSource.value == NowPlayingSource.NONE) {
                         lastActiveSource.value = NowPlayingSource.AUDIOBOOK
                     }
                 }
         }
 
-        // Enforce mutual exclusion: starting Novel TTS pauses Audiobook playback.
+        // Enforce mutual exclusion: starting (or initializing) Novel TTS pauses Audiobook playback.
         scope.launch {
             ttsManager.playbackInfo
                 .map { it.state }
@@ -206,11 +218,11 @@ class PlaybackCoordinator(
                 .collect { ttsState ->
                     if (ttsState == TtsState.PLAYING || ttsState == TtsState.INITIALIZING) {
                         lastActiveSource.value = NowPlayingSource.TTS
-                        if (audioController.state.value.isPlaying) {
+                        if (isAudioActive()) {
                             audioController.pause()
                         }
                     } else if (ttsState == TtsState.PAUSED &&
-                        !audioController.state.value.isPlaying &&
+                        !isAudioActive() &&
                         lastActiveSource.value == NowPlayingSource.NONE
                     ) {
                         lastActiveSource.value = NowPlayingSource.TTS
@@ -222,10 +234,10 @@ class PlaybackCoordinator(
     fun togglePlayPause() {
         when (nowPlaying.value.source) {
             NowPlayingSource.TTS -> {
-                if (ttsManager.isPlaying()) {
+                if (isTtsActive()) {
                     ttsManager.pause()
                 } else {
-                    if (audioController.state.value.isPlaying) {
+                    if (isAudioActive()) {
                         audioController.pause()
                     }
                     lastActiveSource.value = NowPlayingSource.TTS
@@ -233,12 +245,10 @@ class PlaybackCoordinator(
                 }
             }
             NowPlayingSource.AUDIOBOOK -> {
-                if (audioController.state.value.isPlaying) {
+                if (isAudioActive()) {
                     audioController.pause()
                 } else {
-                    if (ttsManager.isPlaying()) {
-                        ttsManager.pause()
-                    }
+                    pauseOrStopActiveTts()
                     lastActiveSource.value = NowPlayingSource.AUDIOBOOK
                     audioController.play()
                 }
@@ -256,7 +266,7 @@ class PlaybackCoordinator(
         when (nowPlaying.value.source) {
             NowPlayingSource.TTS -> {
                 ttsManager.stop()
-                if (audioController.state.value.hasBook && !audioController.state.value.isPlaying) {
+                if (audioController.state.value.hasBook && !isAudioActive()) {
                     audioController.close()
                 }
                 lastActiveSource.value = NowPlayingSource.NONE
@@ -264,7 +274,7 @@ class PlaybackCoordinator(
             NowPlayingSource.AUDIOBOOK -> {
                 audioController.close()
                 val ttsState = ttsManager.playbackInfo.value.state
-                if (ttsState == TtsState.PAUSED || ttsState == TtsState.ERROR) {
+                if (ttsState == TtsState.PAUSED || ttsState == TtsState.ERROR || ttsState == TtsState.INITIALIZING) {
                     ttsManager.stop()
                 }
                 lastActiveSource.value = NowPlayingSource.NONE

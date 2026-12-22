@@ -233,6 +233,7 @@ fun ChapterSplitDialog(
         confirmButton = {
             Button(
                 onClick = { onSelectSplitMode(selectedMode, customMarker) },
+                enabled = selectedMode != ChapterSplitter.SplitMode.CUSTOM_MARKER || customMarker.isNotBlank(),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Text("Next")

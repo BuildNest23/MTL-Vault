@@ -147,6 +147,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     private val tag = "TtsManager"
 
+    private val initLock = Any()
+    @Volatile
+    private var initGeneration = 0
+    @Volatile
+    private var resumeAfterReinit = false
+
+    @Volatile
     private var tts: TextToSpeech? = null
     @Volatile
     private var isInitialized = false
@@ -160,7 +167,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private val _highlightState = MutableStateFlow(TtsHighlightState())
     val highlightState: StateFlow<TtsHighlightState> = _highlightState.asStateFlow()
 
+    @Volatile
     private var chunks: List<String> = emptyList()
+    @Volatile
     private var chapterSentences: List<List<SentenceSpan>> = emptyList()
 
     data class SubUtterance(
@@ -187,8 +196,12 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     /** Id of the sentence utterance we most recently asked the engine to speak. Callbacks for any
      *  other id (e.g. a flushed/superseded utterance) are stale and must be ignored. */
     @Volatile private var activeUtteranceId: String? = null
+    @Volatile private var activeSilenceId: String? = null
     @Volatile
     private var lastAdvancedChunk = -1
+    @Volatile
+    private var consecutiveErrors = 0
+    private var chapterTransitionJob: Job? = null
 
     /**
      * Bumped every time a paragraph is started (tap on a sentence, seek, resume, next paragraph).
@@ -196,9 +209,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
      * changed, so a tap that goes back is not overridden by a job from the paragraph that was playing.
      */
     @Volatile private var speakGeneration = 0
-    private var currentNovelId: String? = null
-    private var currentChapterId: String? = null
-    private var currentChapterTitle: String = ""
+    @Volatile private var currentNovelId: String? = null
+    @Volatile private var currentChapterId: String? = null
+    @Volatile private var currentChapterTitle: String = ""
 
     @Volatile
     private var isSpeakingActive = false
@@ -214,6 +227,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     @Volatile
     private var chunkSpeakers: List<String?> = emptyList()
     private var defaultVoiceName: String? = null
+    @Volatile
     private var voiceByName: Map<String, android.speech.tts.Voice>? = null
     private var appliedVoiceName: String? = null
 
@@ -305,100 +319,162 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun initEngine(onReady: (() -> Unit)? = null) {
-        if (onReady != null) {
-            synchronized(pendingInitCallbacks) {
-                pendingInitCallbacks.add(onReady)
+        val myGen: Int
+        val oldTts: TextToSpeech?
+        val enginePkg: String
+        synchronized(initLock) {
+            if (onReady != null) {
+                synchronized(pendingInitCallbacks) {
+                    pendingInitCallbacks.add(onReady)
+                }
             }
-        }
-        AppLogger.i("TtsManager", "initEngine called: isInitializing=$isInitializing")
-        if (isInitializing) return
+            AppLogger.i("TtsManager", "initEngine called: isInitializing=$isInitializing")
+            if (isInitializing) return
 
-        isInitializing = true
+            isInitializing = true
+            myGen = ++initGeneration
+            oldTts = tts
+            tts = null
+            isInitialized = false
+            voiceByName = null
+            appliedVoiceName = null
+            defaultVoiceName = null
+            enginePkg = activeEngine
+        }
+
         try {
-            tts?.shutdown()
+            oldTts?.shutdown()
         } catch (e: Exception) {
             Log.w(tag, "Old TTS shutdown warning: ${e.localizedMessage}")
         }
-        tts = null
-        isInitialized = false
-        voiceByName = null
-        appliedVoiceName = null
-        defaultVoiceName = null
 
         try {
-            tts = if (activeEngine.isBlank()) {
-                TextToSpeech(context.applicationContext, this)
+            val listener = TextToSpeech.OnInitListener { status ->
+                onInitForGeneration(myGen, status)
+            }
+            val created = if (enginePkg.isBlank()) {
+                TextToSpeech(context.applicationContext, listener)
             } else {
-                TextToSpeech(context.applicationContext, this, activeEngine)
+                TextToSpeech(context.applicationContext, listener, enginePkg)
+            }
+            synchronized(initLock) {
+                if (myGen == initGeneration) {
+                    tts = created
+                } else {
+                    try { created.shutdown() } catch (_: Exception) {}
+                }
             }
         } catch (e: Exception) {
-            isInitializing = false
+            synchronized(initLock) {
+                if (myGen == initGeneration) {
+                    isInitializing = false
+                }
+            }
+            synchronized(pendingInitCallbacks) { pendingInitCallbacks.clear() }
+            isSpeakingActive = false
+            abandonAudioFocus()
             AppLogger.e("TtsManager", "Failed to create TextToSpeech instance", e)
-            val errInfo = TtsPlaybackInfo(
+            _playbackInfo.value = _playbackInfo.value.copy(
                 state = TtsState.ERROR,
                 errorMessage = "Failed to initialize TTS engine: ${e.localizedMessage}"
             )
-            _playbackInfo.value = errInfo
             AppLogger.i("TtsManager", "Playback state: ERROR")
         }
     }
 
     override fun onInit(status: Int) {
-        isInitializing = false
-        if (reinitRequested) {
-            // The engine choice changed while this one was starting; start again with the new choice
-            reinitRequested = false
-            initEngine()
-            return
+        onInitForGeneration(initGeneration, status)
+    }
+
+    private fun onInitForGeneration(gen: Int, status: Int) {
+        val shouldReinit: Boolean
+        val shouldFallbackDefault: Boolean
+        val engine: TextToSpeech?
+        synchronized(initLock) {
+            if (gen != initGeneration) {
+                AppLogger.d("TtsManager", "Ignoring stale onInit callback (gen=$gen, current=$initGeneration)")
+                return
+            }
+            if (reinitRequested) {
+                reinitRequested = false
+                isInitializing = false
+                shouldReinit = true
+                shouldFallbackDefault = false
+                engine = null
+            } else if (status != TextToSpeech.SUCCESS && activeEngine.isNotBlank()) {
+                AppLogger.w("TtsManager", "Speech engine $activeEngine failed to start (code $status), using the system default")
+                activeEngine = ""
+                isInitializing = false
+                shouldReinit = false
+                shouldFallbackDefault = true
+                engine = null
+            } else {
+                shouldReinit = false
+                shouldFallbackDefault = false
+                engine = tts
+            }
         }
-        if (status != TextToSpeech.SUCCESS && activeEngine.isNotBlank()) {
-            AppLogger.w("TtsManager", "Speech engine $activeEngine failed to start (code $status), using the system default")
-            activeEngine = ""
-            initEngine()
-            return
-        }
-        val defaultEng = tts?.defaultEngine ?: "unknown"
-        AppLogger.i("TtsManager", "onInit received: status=$status, defaultEngine=$defaultEng")
-        if (status == TextToSpeech.SUCCESS) {
-            isInitialized = true
-            val engine = tts
-            if (engine != null) {
-                // Apply AudioAttributes for media playback
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    val audioAttributes = AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                    engine.setAudioAttributes(audioAttributes)
-                }
 
-                // Default to US English or default system locale with fallback
-                val defaultLocale = Locale.getDefault()
-                val langResult = engine.setLanguage(defaultLocale)
-                AppLogger.i("TtsManager", "setLanguage($defaultLocale) result=$langResult")
-                if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    val fallbackResult = engine.setLanguage(Locale.US)
-                    AppLogger.i("TtsManager", "setLanguage(Locale.US) fallback result=$fallbackResult")
-                }
-
-                engine.setSpeechRate(speechRate)
-                engine.setPitch(speechPitch)
-
-                defaultVoiceName = try { engine.voice?.name } catch (e: Exception) { null }
-                if (selectedVoiceName != null) {
-                    try {
-                        engine.voices?.find { it.name == selectedVoiceName }?.let {
-                            engine.voice = it
-                            AppLogger.i("TtsManager", "Restored voice: ${it.name}")
+        if (shouldReinit || shouldFallbackDefault) {
+            val resumeNow = resumeAfterReinit
+            resumeAfterReinit = false
+            initEngine(
+                if (resumeNow) {
+                    {
+                        if (!useEdge && !useApi && isSpeakingActive) {
+                            val resumeOffset = if (resumeChunkIndex == currentChunkIndex) resumeCharOffset else 0
+                            prepareAndSpeakChunk(currentChunkIndex, resumeOffset)
                         }
-                    } catch (e: Exception) {
-                        // Some engines throw when asked for their voices. Keep the default voice.
-                        AppLogger.w("TtsManager", "Could not restore voice: ${e.localizedMessage}")
                     }
-                }
-                appliedVoiceName = try { engine.voice?.name } catch (e: Exception) { null }
+                } else null
+            )
+            return
+        }
 
-                setupProgressListener(engine)
+        val defaultEng = engine?.defaultEngine ?: "unknown"
+        AppLogger.i("TtsManager", "onInit received: status=$status, defaultEngine=$defaultEng")
+        if (status == TextToSpeech.SUCCESS && engine != null) {
+            // Apply AudioAttributes for media playback
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                val audioAttributes = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                engine.setAudioAttributes(audioAttributes)
+            }
+
+            // Default to US English or default system locale with fallback
+            val defaultLocale = Locale.getDefault()
+            val langResult = engine.setLanguage(defaultLocale)
+            AppLogger.i("TtsManager", "setLanguage($defaultLocale) result=$langResult")
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                val fallbackResult = engine.setLanguage(Locale.US)
+                AppLogger.i("TtsManager", "setLanguage(Locale.US) fallback result=$fallbackResult")
+            }
+
+            engine.setSpeechRate(speechRate)
+            engine.setPitch(speechPitch)
+
+            defaultVoiceName = try { engine.voice?.name } catch (e: Exception) { null }
+            if (selectedVoiceName != null) {
+                try {
+                    engine.voices?.find { it.name == selectedVoiceName }?.let {
+                        engine.voice = it
+                        AppLogger.i("TtsManager", "Restored voice: ${it.name}")
+                    }
+                } catch (e: Exception) {
+                    // Some engines throw when asked for their voices. Keep the default voice.
+                    AppLogger.w("TtsManager", "Could not restore voice: ${e.localizedMessage}")
+                }
+            }
+            appliedVoiceName = try { engine.voice?.name } catch (e: Exception) { null }
+
+            setupProgressListener(engine)
+
+            synchronized(initLock) {
+                if (gen != initGeneration) return
+                isInitialized = true
+                isInitializing = false
             }
 
             if (_playbackInfo.value.state == TtsState.INITIALIZING) {
@@ -408,11 +484,16 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 )
                 AppLogger.i("TtsManager", "Playback state changed: IDLE")
             } else if (_playbackInfo.value.state == TtsState.ERROR) {
+                val recoveredState = when {
+                    isSpeakingActive -> TtsState.PLAYING
+                    chunks.isNotEmpty() -> TtsState.PAUSED
+                    else -> TtsState.IDLE
+                }
                 _playbackInfo.value = _playbackInfo.value.copy(
-                    state = if (isSpeakingActive) TtsState.PLAYING else TtsState.PAUSED,
+                    state = recoveredState,
                     errorMessage = null
                 )
-                AppLogger.i("TtsManager", "Playback state recovered from ERROR")
+                AppLogger.i("TtsManager", "Playback state recovered from ERROR -> $recoveredState")
             }
 
             // Execute pending callbacks
@@ -427,9 +508,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 }
             }
         } else {
-            isInitialized = false
+            synchronized(initLock) {
+                if (gen != initGeneration) return
+                isInitialized = false
+                isInitializing = false
+            }
+            isSpeakingActive = false
+            abandonAudioFocus()
             synchronized(pendingInitCallbacks) { pendingInitCallbacks.clear() }
-            _playbackInfo.value = TtsPlaybackInfo(
+            _playbackInfo.value = _playbackInfo.value.copy(
                 state = TtsState.ERROR,
                 errorMessage = "TTS initialization failed (code $status)."
             )
@@ -447,59 +534,75 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (utteranceId == null || !utteranceId.startsWith("ch_")) return null
         return try {
             val parts = utteranceId.split("_")
-            val subIdxPos = parts.indexOf("sub")
-            if (subIdxPos >= 3) {
+            val subIdxPos = parts.lastIndexOf("sub")
+            if (subIdxPos >= 3 && subIdxPos + 1 < parts.size) {
                 val chunkIndex = parts[subIdxPos - 1].toInt()
                 val subIndex = parts[subIdxPos + 1].toInt()
-                val basePos = parts.indexOf("base")
-                val baseOffset = if (basePos >= 0 && basePos + 1 < parts.size) parts[basePos + 1].toInt() else 0
+                val basePos = parts.lastIndexOf("base")
+                val baseOffset = if (basePos > subIdxPos && basePos + 1 < parts.size) parts[basePos + 1].toInt() else 0
                 ParsedUtterance(chunkIndex, subIndex, baseOffset)
             } else {
                 val chunkIndex = parts.last().toInt()
                 ParsedUtterance(chunkIndex, 0, 0)
             }
         } catch (e: Exception) {
-            extractChunkIndex(utteranceId)?.let { ParsedUtterance(it, 0, 0) }
+            null
         }
+    }
+
+    private fun extractSilenceChunkIndex(utteranceId: String?): Int? {
+        if (utteranceId == null || !utteranceId.startsWith("silence_")) return null
+        val parts = utteranceId.split("_")
+        // Format: silence_<chapterId>_<chunkIndex>_<generation>
+        return if (parts.size >= 4) parts[parts.size - 2].toIntOrNull() else parts.lastOrNull()?.toIntOrNull()
     }
 
     private fun handleUtteranceStart(utteranceId: String?) {
         AppLogger.d("TtsManager", "onStart: utteranceId=$utteranceId")
-        if (utteranceId != null && utteranceId.startsWith("ch_")) {
-            val parsed = parseUtteranceId(utteranceId)
-            val index = parsed?.chunkIndex ?: (extractChunkIndex(utteranceId) ?: currentChunkIndex)
-            currentChunkIndex = index
-            mainScope.launch {
-                val now = System.currentTimeMillis()
-                val inFallbackCooldown = (useApi && now < apiRetryAfterMs) || (useEdge && !useApi && now < edgeRetryAfterMs)
-                val activeNotice = if (inFallbackCooldown) fallbackNotice else null
-                if (!inFallbackCooldown) fallbackNotice = null
-                _playbackInfo.value = _playbackInfo.value.copy(
-                    state = TtsState.PLAYING,
-                    currentChunkIndex = index,
-                    errorMessage = activeNotice
-                )
-                AppLogger.d("TtsManager", "Playback state: PLAYING, chunk=$index")
+        if (utteranceId == null || !utteranceId.startsWith("ch_")) return
+        if (!isSpeakingActive || utteranceId != activeUtteranceId) {
+            AppLogger.d("TtsManager", "onStart ignored (stale/inactive): $utteranceId, active=$activeUtteranceId, speaking=$isSpeakingActive")
+            return
+        }
+        val parsed = parseUtteranceId(utteranceId) ?: return
+        val index = parsed.chunkIndex
+        val genAtStart = speakGeneration
+        consecutiveErrors = 0
+        currentChunkIndex = index
+        val chapterAtStart = currentChapterId.orEmpty()
+        val localChunks = chunks
+        mainScope.launch {
+            if (!isSpeakingActive || genAtStart != speakGeneration || utteranceId != activeUtteranceId) {
+                return@launch
             }
+            val now = System.currentTimeMillis()
+            val inFallbackCooldown = (useApi && now < apiRetryAfterMs) || (useEdge && !useApi && now < edgeRetryAfterMs)
+            val activeNotice = if (inFallbackCooldown) fallbackNotice else null
+            if (!inFallbackCooldown) fallbackNotice = null
+            _playbackInfo.value = _playbackInfo.value.copy(
+                state = TtsState.PLAYING,
+                currentChunkIndex = index,
+                errorMessage = activeNotice
+            )
+            AppLogger.d("TtsManager", "Playback state: PLAYING, chunk=$index")
+        }
 
-            // Highlight the sentence (sub-utterance) that just started speaking.
-            // This does not depend on onRangeStart, which many engines never send.
-            if (parsed != null && isSpeakingActive) {
-                val sub = currentSubUtterances.getOrNull(parsed.subIndex)
-                if (sub != null && sub.baseCharOffset == parsed.baseOffset) {
-                    resumeChunkIndex = index
-                    resumeCharOffset = sub.baseCharOffset
-                    _highlightState.value = TtsHighlightState(
-                        paragraphIndex = index,
-                        sentenceStart = sub.baseCharOffset,
-                        sentenceEnd = sub.endCharOffset,
-                        isSentenceLevel = true,
-                        paragraphLength = chunks.getOrNull(index)?.length ?: 0
-                    )
-                    if (AppLogger.isDetailedLogging) {
-                        AppLogger.d("TtsManager", "Highlight sentence: chunk=$index span=${sub.baseCharOffset}-${sub.endCharOffset}")
-                    }
-                }
+        // Highlight the sentence (sub-utterance) that just started speaking.
+        // This does not depend on onRangeStart, which many engines never send.
+        val sub = currentSubUtterances.getOrNull(parsed.subIndex)
+        if (sub != null && sub.baseCharOffset == parsed.baseOffset) {
+            resumeChunkIndex = index
+            resumeCharOffset = sub.baseCharOffset
+            _highlightState.value = TtsHighlightState(
+                paragraphIndex = index,
+                sentenceStart = sub.baseCharOffset,
+                sentenceEnd = sub.endCharOffset,
+                isSentenceLevel = true,
+                paragraphLength = localChunks.getOrNull(index)?.length ?: 0,
+                chapterId = chapterAtStart
+            )
+            if (AppLogger.isDetailedLogging) {
+                AppLogger.d("TtsManager", "Highlight sentence: chunk=$index span=${sub.baseCharOffset}-${sub.endCharOffset}")
             }
         }
     }
@@ -516,11 +619,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             AppLogger.d("TtsManager", "onDone ignored (stale): $utteranceId, active=$activeUtteranceId")
             return
         }
-        if (utteranceId != null && utteranceId.startsWith("silence_") &&
-            (extractChunkIndex(utteranceId) != currentChunkIndex ||
-                !utteranceId.startsWith("silence_${currentChapterId}_"))
-        ) {
-            return // pause marker from a paragraph/chapter that is no longer the current one
+        if (utteranceId != null && utteranceId.startsWith("silence_")) {
+            if (utteranceId != activeSilenceId) {
+                AppLogger.d("TtsManager", "onDone silence ignored (stale): $utteranceId, active=$activeSilenceId")
+                return
+            }
+            activeSilenceId = null
+            val finishedIndex = extractSilenceChunkIndex(utteranceId) ?: currentChunkIndex
+            advanceToNextChunk(finishedIndex)
+            return
         }
         if (parsed != null) {
             val finishedChunk = parsed.chunkIndex
@@ -537,16 +644,19 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 return
             }
 
-            val silenceId = "silence_${currentChapterId}_$finishedChunk"
+            val silenceId = "silence_${currentChapterId}_${finishedChunk}_$generationAtFinish"
             // The delayed fallbacks below must only act on THIS chapter. For a one-paragraph chapter,
             // the old chapter's fallback fired inside the next chapter (its paragraph 0 has the same
             // index) and ended it after ~2 seconds, skipping straight to the chapter after.
             val chapterAtFinish = currentChapterId
             var silenceQueued = false
             try {
+                activeSilenceId = silenceId
                 val res = engine?.playSilentUtterance(500L, TextToSpeech.QUEUE_ADD, silenceId) ?: TextToSpeech.ERROR
                 silenceQueued = (res == TextToSpeech.SUCCESS)
+                if (!silenceQueued) activeSilenceId = null
             } catch (e: Exception) {
+                activeSilenceId = null
                 Log.w(tag, "playSilentUtterance failed: ${e.localizedMessage}")
             }
 
@@ -568,13 +678,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                         currentChunkIndex == finishedChunk && lastAdvancedChunk < finishedChunk &&
                         generationAtFinish == speakGeneration
                     ) {
+                        activeSilenceId = null
                         advanceToNextChunk(finishedChunk)
                     }
                 }
             }
-        } else if (utteranceId != null && utteranceId.startsWith("silence_")) {
-            val finishedIndex = extractChunkIndex(utteranceId) ?: currentChunkIndex
-            advanceToNextChunk(finishedIndex)
         }
     }
 
@@ -585,7 +693,8 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             }
 
             override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                if (utteranceId != null && utteranceId.startsWith("ch_")) {
+                if (!isSpeakingActive || utteranceId == null || utteranceId != activeUtteranceId) return
+                if (utteranceId.startsWith("ch_")) {
                     val parsed = parseUtteranceId(utteranceId) ?: return
                     handleRangeStart(parsed.chunkIndex, parsed.baseOffset, start, end)
                 }
@@ -600,6 +709,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 AppLogger.e("TtsManager", "onError deprecated: utteranceId=$utteranceId")
                 if (utteranceId != null && utteranceId.startsWith("preview_")) return
                 if (utteranceId != null && utteranceId.startsWith("ch_") && utteranceId != activeUtteranceId) return
+                if (utteranceId != null && utteranceId.startsWith("silence_") && utteranceId != activeSilenceId) return
                 handleUtteranceError("Synthesis error on $utteranceId", TextToSpeech.ERROR)
             }
 
@@ -609,6 +719,10 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 // Without this check it made the reader skip the paragraph that was just started.
                 if (utteranceId != null && utteranceId.startsWith("ch_") && utteranceId != activeUtteranceId) {
                     AppLogger.d("TtsManager", "onError ignored (stale): $utteranceId, active=$activeUtteranceId")
+                    return
+                }
+                if (utteranceId != null && utteranceId.startsWith("silence_") && utteranceId != activeSilenceId) {
+                    AppLogger.d("TtsManager", "onError silence ignored (stale): $utteranceId, active=$activeSilenceId")
                     return
                 }
                 val msg = when (errorCode) {
@@ -629,21 +743,27 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         if (!isSpeakingActive) return
         if (finishedIndex <= lastAdvancedChunk && lastAdvancedChunk != -1) return
         lastAdvancedChunk = finishedIndex
+        val genAtAdvance = speakGeneration
+        val chapterAtAdvance = currentChapterId
 
         mainScope.launch {
+            if (!isSpeakingActive || genAtAdvance != speakGeneration || chapterAtAdvance != currentChapterId) {
+                return@launch
+            }
+            val localChunks = chunks
             val nextIndex = finishedIndex + 1
-            if (nextIndex < chunks.size) {
+            if (nextIndex < localChunks.size) {
                 currentChunkIndex = nextIndex
                 prepareAndSpeakChunk(nextIndex, 0)
             } else {
                 // Current chapter finished naturally! Do not set IDLE here so service is not prematurely torn down.
-                currentChunkIndex = chunks.size
+                currentChunkIndex = localChunks.size
                 _playbackInfo.value = _playbackInfo.value.copy(
-                    currentChunkIndex = chunks.size,
+                    currentChunkIndex = localChunks.size,
                     errorMessage = null
                 )
                 _highlightState.value = TtsHighlightState()
-                AppLogger.i("TtsManager", "Chapter complete: novelId=$currentNovelId, chapterId=$currentChapterId, totalChunks=${chunks.size}")
+                AppLogger.i("TtsManager", "Chapter complete: novelId=$currentNovelId, chapterId=$currentChapterId, totalChunks=${localChunks.size}")
                 // Mark as read here, independent of the Reader screen/ViewModel, so it also works when the
                 // screen is off or the reader was closed and TTS keeps going in the background.
                 markChapterReadInBackground(currentChapterId)
@@ -669,12 +789,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
      */
     private fun continueInBackground() {
         val app = context.applicationContext as? MtlVaultApplication
-        mainScope.launch {
+        val genAtContinue = speakGeneration
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = mainScope.launch {
             val continueReading = try {
                 app?.settingsDataStore?.settingsFlow?.first()?.continueReading ?: true
             } catch (e: Exception) {
                 true
             }
+            if (!isSpeakingActive || genAtContinue != speakGeneration) return@launch
             if (continueReading) skipToNextChapter() else stop()
         }
     }
@@ -697,16 +820,29 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             return
         }
 
+        val errCount = ++consecutiveErrors
+        if (errCount >= 3) {
+            AppLogger.w("TtsManager", "Stopping skip after $errCount consecutive TTS errors: $message")
+            consecutiveErrors = 0
+            pause()
+            _playbackInfo.value = _playbackInfo.value.copy(errorMessage = message)
+            return
+        }
+
+        val genAtError = speakGeneration
         mainScope.launch {
+            if (!isSpeakingActive || genAtError != speakGeneration) return@launch
             // Automatically advance past problematic chunk instead of freezing
+            val localChunks = chunks
             val nextIndex = currentChunkIndex + 1
-            if (nextIndex < chunks.size) {
+            if (nextIndex < localChunks.size) {
                 currentChunkIndex = nextIndex
                 _playbackInfo.value = _playbackInfo.value.copy(
                     currentChunkIndex = nextIndex,
                     errorMessage = null
                 )
                 delay(80)
+                if (!isSpeakingActive || genAtError != speakGeneration) return@launch
                 prepareAndSpeakChunk(nextIndex, 0)
             } else {
                 // At chapter end with error, pause safely without setting IDLE or ERROR
@@ -759,6 +895,18 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         /** Load the chapter and sit on [startFromChunkIndex] in the paused state, without speaking. */
         startPaused: Boolean = false
     ) {
+        // Stop any in-flight speech or chapter transition before mutating chapter state
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = null
+        speakGeneration++
+        activeUtteranceId = null
+        activeSilenceId = null
+        consecutiveErrors = 0
+        isSpeakingActive = false
+        try { tts?.stop() } catch (_: Exception) {}
+        edge?.stop()
+        apiRef?.stop()
+
         // prepareChapter splits the text (same 1-to-1 paragraphs as the screen) and stores the chapter info
         prepareChapter(novelId, chapterId, chapterTitle, content, maxChars, onChapterComplete)
         currentChunkIndex = startFromChunkIndex.coerceIn(0, (chunks.size - 1).coerceAtLeast(0))
@@ -773,10 +921,6 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             // Used when the text changes (a Replacement rule) while playback is paused. Starting to
             // speak and pausing right away raced with the engine's "started" callback, which put the
             // state back to PLAYING with no sound.
-            isSpeakingActive = false
-            try { tts?.stop() } catch (e: Exception) { }
-            edge?.stop()
-            apiRef?.stop()
             _playbackInfo.value = TtsPlaybackInfo(
                 state = TtsState.PAUSED,
                 novelId = novelId,
@@ -792,6 +936,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
         if (chunks.isEmpty()) {
             AppLogger.w("TtsManager", "playChapter: chunks empty for chapterId=$chapterId")
+            abandonAudioFocus()
             _playbackInfo.value = TtsPlaybackInfo(
                 state = TtsState.IDLE,
                 novelId = novelId,
@@ -802,10 +947,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             return
         }
 
+        val genAtPlay = speakGeneration
         ensureReady {
+            if (genAtPlay != speakGeneration) return@ensureReady
             if (!requestAudioFocus()) {
                 AppLogger.e("TtsManager", "playChapter: Audio focus request denied")
-                _playbackInfo.value = TtsPlaybackInfo(
+                isSpeakingActive = false
+                _playbackInfo.value = _playbackInfo.value.copy(
                     state = TtsState.ERROR,
                     errorMessage = "Could not gain audio focus."
                 )
@@ -878,17 +1026,20 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private fun handleRangeStart(chunkIndex: Int, baseOffset: Int, start: Int, end: Int) {
         // Optional refinement only (engines that send word ranges). Never highlights a whole paragraph.
         if (!isSpeakingActive) return
-        if (chunkIndex < 0 || chunkIndex >= chunks.size) return
-        val paragraphText = chunks[chunkIndex]
+        val localChunks = chunks
+        if (chunkIndex < 0 || chunkIndex >= localChunks.size) return
+        val paragraphText = localChunks[chunkIndex]
         val sentences = chapterSentences.getOrNull(chunkIndex) ?: SentenceSplitter.splitIntoSentences(paragraphText)
         val absoluteOffset = (baseOffset + start).coerceIn(0, paragraphText.length)
         val sentence = SentenceSplitter.findSentence(sentences, absoluteOffset) ?: return
+        val chapterAtRange = currentChapterId.orEmpty()
 
         val current = _highlightState.value
         if (current.paragraphIndex == chunkIndex &&
             current.sentenceStart == sentence.start &&
             current.sentenceEnd == sentence.end &&
-            current.isSentenceLevel
+            current.isSentenceLevel &&
+            current.chapterId == chapterAtRange
         ) {
             return // Update ONLY when the sentence changes, not on every word!
         }
@@ -898,21 +1049,23 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
             sentenceStart = sentence.start,
             sentenceEnd = sentence.end,
             isSentenceLevel = true,
-            paragraphLength = paragraphText.length
+            paragraphLength = paragraphText.length,
+            chapterId = chapterAtRange
         )
     }
 
     private fun prepareAndSpeakChunk(index: Int, startCharOffset: Int = 0) {
-        if (!isSpeakingActive || chunks.isEmpty()) return
+        val localChunks = chunks
+        if (!isSpeakingActive || localChunks.isEmpty()) return
         speakGeneration++
-        if (index < 0 || index >= chunks.size) {
+        if (index < 0 || index >= localChunks.size) {
             onChapterCompleteCallback?.invoke()
             return
         }
 
         saveProgressInBackground(index)
 
-        val paragraphText = chunks[index]
+        val paragraphText = localChunks[index]
         val sentences = chapterSentences.getOrNull(index) ?: SentenceSplitter.splitIntoSentences(paragraphText)
         resumeChunkIndex = index
         resumeCharOffset = startCharOffset
@@ -927,18 +1080,29 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val sub = currentSubUtterances.getOrNull(currentSubUtteranceIndex) ?: return
 
         if (useApi && System.currentTimeMillis() >= apiRetryAfterMs) {
+            try { tts?.stop() } catch (_: Exception) {}
+            edge?.stop()
             speakWithApi(chunkIndex, sub)
             return
         }
         if (useEdge && !useApi && System.currentTimeMillis() >= edgeRetryAfterMs) {
+            try { tts?.stop() } catch (_: Exception) {}
+            apiRef?.stop()
             speakWithEdge(chunkIndex, sub)
             return
         }
 
+        edge?.stop()
+        apiRef?.stop()
         val engine = tts
         if (engine == null || !isInitialized) {
             AppLogger.w("TtsManager", "speakCurrentSubUtterance: engine not ready, calling initEngine")
-            initEngine { speakCurrentSubUtterance(chunkIndex) }
+            val genAtInit = speakGeneration
+            initEngine {
+                if (isSpeakingActive && genAtInit == speakGeneration) {
+                    speakCurrentSubUtterance(chunkIndex)
+                }
+            }
             return
         }
 
@@ -959,10 +1123,18 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 return
             }
             initEngine {
-                if (isSpeakingActive && _playbackInfo.value.state == TtsState.PLAYING) {
+                if (isSpeakingActive && utteranceId == activeUtteranceId && _playbackInfo.value.state == TtsState.PLAYING) {
                     val retryEngine = tts
-                    val retryResult = retryEngine?.speak(chunkText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-                    AppLogger.i("TtsManager", "retry speak result=$retryResult")
+                    if (retryEngine != null) {
+                        applyVoiceForChunk(retryEngine, chunkIndex)
+                        val retryResult = retryEngine.speak(chunkText, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                        AppLogger.i("TtsManager", "retry speak result=$retryResult")
+                        if (retryResult != TextToSpeech.SUCCESS) {
+                            handleUtteranceError("TTS engine speak failed ($retryResult)", TextToSpeech.ERROR)
+                        }
+                    } else {
+                        handleUtteranceError("TTS engine unavailable after reinit", TextToSpeech.ERROR)
+                    }
                 }
             }
         }
@@ -1024,23 +1196,30 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun apiSpeaker(): EdgeSpeaker {
+        // Capture provider locally so queued synthesis tasks never cross-call after an apiType switch
+        val boundType = apiType
         // Gemini audio is WAV; OpenAI-style servers are asked for MP3 (much smaller on disk)
-        if (apiRef != null && apiSpeakerType != apiType) {
+        if (apiRef != null && apiSpeakerType != boundType) {
             apiRef?.release()
             apiRef = null
         }
         return apiRef ?: EdgeSpeaker(
             context.applicationContext, _edgeProgress,
-            cacheFolder = "api_tts_$apiType", extension = if (apiType == "gemini") ".wav" else ".mp3",
+            cacheFolder = "api_tts_$boundType", extension = if (boundType == "gemini") ".wav" else ".mp3",
             customSynth = { text, voice ->
-                if (apiType == "gemini") geminiClientInst.synthesize(text, voice)
+                if (boundType == "gemini") geminiClientInst.synthesize(text, voice)
                 else openAiClientInst.synthesize(text, voice)
             },
-            customClose = { }
+            customClose = { },
+            cacheScopeKey = {
+                if (boundType == "gemini") "gemini:${apiModel.ifBlank { GeminiVoices.MODEL_FLASH }}"
+                else "openai:$apiUrl|${apiModel.ifBlank { "kokoro" }}"
+            },
+            maxParallel = if (boundType == "gemini") 1 else 3
         ).also {
             it.wifiOnly = edgeWifiOnly
             apiRef = it
-            apiSpeakerType = apiType
+            apiSpeakerType = boundType
         }
     }
 
@@ -1130,7 +1309,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         ))
         val edgeConfigChanged = nextUseEdge != useEdge || (nextUseEdge && nextEdgeVoice != this.edgeVoice)
         val apiTypeChanged = nextApiType != this.apiType
-        val apiSourceChanged = apiTypeChanged || apiUrl != this.apiUrl || nextApiModel != this.apiModel
+        val sameProviderSourceChanged = !apiTypeChanged && (apiUrl != this.apiUrl || nextApiModel != this.apiModel)
 
         useApi = nextUseApi
         useEdge = nextUseEdge
@@ -1147,8 +1326,12 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
         if (!apiConfigChanged && !edgeConfigChanged) return
 
-        if (apiSourceChanged) {
-            apiRef?.clearCache()
+        // Only clear in-flight / stale cache for the same provider (do not wipe the previous provider's
+        // separate cache folder on apiTypeChanged, and do not mark the chapter user-suspended).
+        if (sameProviderSourceChanged) {
+            apiRef?.clearCache(suspendChapter = false)
+        } else if (apiTypeChanged) {
+            apiRef?.stopQueue()
         }
         if (apiConfigChanged) apiRetryAfterMs = 0L
         if (edgeConfigChanged) edgeRetryAfterMs = 0L
@@ -1382,12 +1565,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private var edgeChunkTextsSource: List<String>? = null
 
     private fun edgeTextsForChunk(index: Int): List<String> {
-        if (edgeChunkTextsSource !== chunks) {
+        val localChunks = chunks
+        if (edgeChunkTextsSource !== localChunks) {
             edgeChunkTexts.clear()
-            edgeChunkTextsSource = chunks
+            edgeChunkTextsSource = localChunks
         }
         return edgeChunkTexts.getOrPut(index) {
-            val paragraph = chunks[index]
+            val paragraph = localChunks[index]
             val sentences = chapterSentences.getOrNull(index) ?: SentenceSplitter.splitIntoSentences(paragraph)
             buildSubUtterances(paragraph, sentences, 0).map { it.text }
         }
@@ -1399,26 +1583,33 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
      * a standby player.
      */
     private fun queueUpcoming(chunkIndex: Int) {
+        val localChunks = chunks
+        if (localChunks.isEmpty()) return
         val all = ArrayList<String>()
-        for (c in 0 until chunkIndex.coerceAtMost(chunks.size)) {
-            all.addAll(edgeTextsForChunk(c))
-        }
-        val startIndex = all.size + currentSubUtteranceIndex
-        for (sub in currentSubUtterances) all.add(sub.text)
-        var next = chunkIndex + 1
-        while (next < chunks.size) {
-            all.addAll(edgeTextsForChunk(next))
-            next++
+        var startIndex = 0
+        for (c in 0 until localChunks.size) {
+            val textsInChunk = edgeTextsForChunk(c)
+            if (c == chunkIndex) {
+                val activeSubText = currentSubUtterances.getOrNull(currentSubUtteranceIndex)?.text
+                val offsetInFull = if (activeSubText != null) {
+                    val fullStart = (textsInChunk.size - currentSubUtterances.size).coerceAtLeast(0)
+                    val matched = textsInChunk.indexOf(activeSubText)
+                    if (matched >= 0) matched else (fullStart + currentSubUtteranceIndex).coerceIn(0, textsInChunk.size)
+                } else {
+                    0
+                }
+                startIndex = all.size + offsetInFull
+            }
+            all.addAll(textsInChunk)
         }
         val speaker = (if (useApi) apiRef else edge) ?: return
         val voiceNow = if (useApi) apiVoiceForChunk(chunkIndex) else edgeVoice
         var voiceList: List<String>? = null
         if (useApi) {
             val vl = ArrayList<String>(all.size)
-            for (c in 0 until chunks.size) {
+            for (c in 0 until localChunks.size) {
                 val v = apiVoiceForChunk(c)
-                val n = if (c == chunkIndex) currentSubUtterances.size else edgeTextsForChunk(c).size
-                repeat(n) { vl.add(v) }
+                repeat(edgeTextsForChunk(c).size) { vl.add(v) }
             }
             voiceList = vl
         }
@@ -1513,14 +1704,21 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun playFromSentence(paraIndex: Int, startCharOffset: Int) {
-        if (chunks.isEmpty() || paraIndex !in chunks.indices) return
-        val paragraphText = chunks[paraIndex]
+        val localChunks = chunks
+        if (localChunks.isEmpty() || paraIndex !in localChunks.indices) return
+        val paragraphText = localChunks[paraIndex]
         val sentences = chapterSentences.getOrNull(paraIndex) ?: SentenceSplitter.splitIntoSentences(paragraphText)
         val targetSentence = SentenceSplitter.findSentence(sentences, startCharOffset)
         val effectiveStartOffset = targetSentence?.start ?: startCharOffset
 
         AppLogger.i("TtsManager", "start-from-sentence: para=$paraIndex, charOffset=$effectiveStartOffset, sentence='${targetSentence?.text?.take(30)}...'")
 
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = null
+        speakGeneration++
+        activeUtteranceId = null
+        activeSilenceId = null
+        consecutiveErrors = 0
         currentChunkIndex = paraIndex
         lastAdvancedChunk = paraIndex - 1
         _playbackInfo.value = _playbackInfo.value.copy(
@@ -1534,17 +1732,23 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 paragraphIndex = paraIndex,
                 sentenceStart = targetSentence.start,
                 sentenceEnd = targetSentence.end,
-                isSentenceLevel = true
+                isSentenceLevel = true,
+                paragraphLength = paragraphText.length,
+                chapterId = currentChapterId.orEmpty()
             )
         }
 
+        val genAtPlay = speakGeneration
         ensureReady {
+            if (genAtPlay != speakGeneration) return@ensureReady
             if (requestAudioFocus()) {
+                configureLanguageForText(paragraphText.take(600))
                 isSpeakingActive = true
                 TtsPlaybackService.start(context)
                 prepareAndSpeakChunk(paraIndex, effectiveStartOffset)
             } else {
                 AppLogger.w("TtsManager", "playFromSentence: audio focus denied")
+                isSpeakingActive = false
                 _playbackInfo.value = _playbackInfo.value.copy(state = TtsState.PAUSED)
             }
         }
@@ -1552,6 +1756,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     fun pause() {
         AppLogger.i("TtsManager", "pause() called")
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = null
+        speakGeneration++
+        activeUtteranceId = null
+        activeSilenceId = null
         isSpeakingActive = false
         try {
             tts?.stop()
@@ -1571,9 +1780,13 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         AppLogger.i("TtsManager", "resume() called")
         if (chunks.isEmpty()) return
 
+        speakGeneration++
+        val genAtResume = speakGeneration
         ensureReady {
+            if (genAtResume != speakGeneration) return@ensureReady
             if (requestAudioFocus()) {
                 isSpeakingActive = true
+                consecutiveErrors = 0
                 _playbackInfo.value = _playbackInfo.value.copy(
                     state = TtsState.PLAYING,
                     errorMessage = null
@@ -1591,6 +1804,12 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     fun stop(triggerServiceStop: Boolean = true) {
         AppLogger.i("TtsManager", "stop() called (triggerServiceStop=$triggerServiceStop)")
         cancelSleepTimer()
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = null
+        speakGeneration++
+        activeUtteranceId = null
+        activeSilenceId = null
+        consecutiveErrors = 0
         isSpeakingActive = false
         lastAdvancedChunk = -1
         try {
@@ -1602,6 +1821,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         edge?.stopQueue()
         apiRef?.stop()
         apiRef?.stopQueue()
+        _edgeProgress.value = EdgeProgress()
         stopPreviewPlayer()
         fallbackNotice = null
         abandonAudioFocus()
@@ -1618,18 +1838,36 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun seekToChunk(index: Int) {
-        if (chunks.isEmpty()) return
-        val target = index.coerceIn(0, chunks.size - 1)
+        val localChunks = chunks
+        if (localChunks.isEmpty()) return
+        val target = index.coerceIn(0, localChunks.size - 1)
         AppLogger.i("TtsManager", "seekToChunk: target=$target")
         lastAdvancedChunk = target - 1
         currentChunkIndex = target
+        resumeChunkIndex = target
+        resumeCharOffset = 0
         _playbackInfo.value = _playbackInfo.value.copy(
             currentChunkIndex = target
         )
         if (isSpeakingActive || _playbackInfo.value.state == TtsState.PLAYING) {
+            val genAtSeek = speakGeneration
             ensureReady {
-                speakCurrentChunk()
+                if (isSpeakingActive && genAtSeek == speakGeneration) {
+                    speakCurrentChunk()
+                }
             }
+        } else {
+            val paragraphText = localChunks[target]
+            val firstSentence = chapterSentences.getOrNull(target)?.firstOrNull()
+            _highlightState.value = TtsHighlightState(
+                paragraphIndex = target,
+                sentenceStart = firstSentence?.start ?: 0,
+                sentenceEnd = firstSentence?.end ?: paragraphText.length,
+                isSentenceLevel = true,
+                paragraphLength = paragraphText.length,
+                chapterId = currentChapterId.orEmpty()
+            )
+            saveProgressInBackground(target)
         }
     }
 
@@ -1670,8 +1908,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     private fun saveProgressInBackground(chunkIndex: Int) {
         val novelId = currentNovelId ?: return
         val chapterId = currentChapterId ?: return
-        if (chunks.isEmpty()) return
-        val paragraph = chunkIndex.coerceIn(0, chunks.size - 1)
+        val localChunks = chunks
+        if (localChunks.isEmpty()) return
+        val paragraph = chunkIndex.coerceIn(0, localChunks.size - 1)
         val app = context.applicationContext as? MtlVaultApplication ?: return
         mainScope.launch {
             try {
@@ -1706,8 +1945,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val novelId = currentNovelId ?: return
         val chapterId = currentChapterId ?: return
         val app = context.applicationContext as? MtlVaultApplication ?: return
+        val shouldAutoPlay = isSpeakingActive || _playbackInfo.value.state == TtsState.PLAYING
+        val genAtRequest = speakGeneration
 
-        mainScope.launch {
+        chapterTransitionJob?.cancel()
+        chapterTransitionJob = mainScope.launch {
             val repository = app.novelRepository
             val currentChapter = repository.getChapterByIdSync(chapterId) ?: return@launch
             val targetChapter = if (forward) {
@@ -1716,17 +1958,21 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 repository.getPrevChapter(novelId, currentChapter.orderIndex)
             }
 
+            if (genAtRequest != speakGeneration) return@launch
             if (targetChapter != null) {
                 val rendered = withContext(Dispatchers.Default) {
                     repository.getRenderedChapterContent(novelId, targetChapter)
                 }
+                if (genAtRequest != speakGeneration) return@launch
+                if (shouldAutoPlay && !isSpeakingActive) return@launch
                 playChapter(
                     novelId = novelId,
                     chapterId = targetChapter.id,
                     chapterTitle = targetChapter.title,
                     content = rendered,
                     startFromChunkIndex = 0,
-                    maxChars = currentMaxChars
+                    maxChars = currentMaxChars,
+                    startPaused = !shouldAutoPlay
                 )
             } else {
                 stop(triggerServiceStop = true)
@@ -1760,7 +2006,12 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         _sleepTimer.value = SleepTimerState(endAtMs = endAt, minutes = minutes)
         AppLogger.i("TtsManager", "Sleep timer set: $minutes min")
         sleepJob = mainScope.launch {
-            delay(minutes * 60_000L)
+            // Poll wall-clock remaining time in short slices so deep sleep doesn't drift far from endAtMs
+            while (true) {
+                val remaining = endAt - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                delay(minOf(remaining, 15_000L))
+            }
             onSleepTimerExpired()
         }
     }
@@ -1806,10 +2057,11 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
 
     /** Rough time left in the chapter, from the remaining characters and the speech rate. */
     fun estimatedRemainingSeconds(): Int {
-        if (chunks.isEmpty()) return 0
-        val from = currentChunkIndex.coerceIn(0, chunks.size)
+        val localChunks = chunks
+        if (localChunks.isEmpty()) return 0
+        val from = currentChunkIndex.coerceIn(0, localChunks.size)
         var chars = 0
-        for (i in from until chunks.size) chars += chunks[i].length
+        for (i in from until localChunks.size) chars += localChunks[i].length
         return (chars / (15f * speechRate.coerceAtLeast(0.1f))).toInt()
     }
 
@@ -1817,17 +2069,25 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     fun currentSpeechRate(): Float = speechRate
 
     fun setSpeechRate(rate: Float) {
+        if (rate == speechRate) return
         speechRate = rate
         tts?.setSpeechRate(rate)
         apiRef?.updatePlaybackParams(rate, speechPitch)
         edge?.updatePlaybackParams(rate, speechPitch)
+        if (useEdge && !useApi && isSpeakingActive && chunks.isNotEmpty()) {
+            queueUpcoming(currentChunkIndex)
+        }
     }
 
     fun setSpeechPitch(pitch: Float) {
+        if (pitch == speechPitch) return
         speechPitch = pitch
         tts?.setPitch(pitch)
         apiRef?.updatePlaybackParams(speechRate, pitch)
         edge?.updatePlaybackParams(speechRate, pitch)
+        if (useEdge && !useApi && isSpeakingActive && chunks.isNotEmpty()) {
+            queueUpcoming(currentChunkIndex)
+        }
     }
 
     /**
@@ -1898,6 +2158,7 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 AppLogger.w("TtsManager", "Error stopping TTS while switching engine: ${e.localizedMessage}")
             }
             if (isInitializing) {
+                resumeAfterReinit = wasActive
                 reinitRequested = true
             } else {
                 initEngine {
@@ -1943,14 +2204,15 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
         val engine = tts ?: return
         if (!isInitialized) return
         try {
-            if (voiceName.isNotBlank()) {
-                val voice = findVoice(engine, voiceName)
+            val targetName = voiceName.ifBlank { selectedVoiceName ?: defaultVoiceName.orEmpty() }
+            if (targetName.isNotBlank()) {
+                val voice = findVoice(engine, targetName)
                 if (voice == null) {
-                    AppLogger.w("TtsManager", "Preview: voice not found: '$voiceName'")
+                    AppLogger.w("TtsManager", "Preview: voice not found: '$targetName'")
                 } else {
                     val res = engine.setVoice(voice)
-                    appliedVoiceName = if (res == TextToSpeech.SUCCESS) voiceName else null
-                    AppLogger.i("TtsManager", "Preview voice='$voiceName' result=$res")
+                    appliedVoiceName = if (res == TextToSpeech.SUCCESS) targetName else null
+                    AppLogger.i("TtsManager", "Preview voice='$targetName' result=$res")
                 }
             }
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "preview_" + System.currentTimeMillis())
@@ -1991,14 +2253,29 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
     }
 
     fun setVoice(voiceName: String) {
-        selectedVoiceName = voiceName.ifBlank { null }
-        if (voiceName.isBlank()) appliedVoiceName = null
+        val normalized = voiceName.ifBlank { null }
+        if (normalized == selectedVoiceName) return
+        selectedVoiceName = normalized
+        if (normalized == null) {
+            appliedVoiceName = null
+            val engine = tts ?: return
+            val fallback = defaultVoiceName ?: return
+            try {
+                findVoice(engine, fallback)?.let {
+                    engine.voice = it
+                    appliedVoiceName = fallback
+                }
+            } catch (e: Exception) {
+                AppLogger.w("TtsManager", "Could not restore default voice: ${e.localizedMessage}")
+            }
+            return
+        }
         val engine = tts ?: return
         try {
-            val target = engine.voices?.find { it.name == voiceName }
+            val target = findVoice(engine, normalized)
             if (target != null) {
                 engine.voice = target
-                appliedVoiceName = voiceName
+                appliedVoiceName = normalized
             }
         } catch (e: Exception) {
             AppLogger.w("TtsManager", "Could not set voice: ${e.localizedMessage}")
@@ -2119,8 +2396,9 @@ class TtsManager(private val context: Context) : TextToSpeech.OnInitListener {
                 .setAudioAttributes(playbackAttributes)
                 .setOnAudioFocusChangeListener(audioFocusChangeListener)
                 .build()
-            audioFocusRequest = request
-            am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val result = am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (result) audioFocusRequest = request
+            result
         } else {
             @Suppress("DEPRECATION")
             am.requestAudioFocus(

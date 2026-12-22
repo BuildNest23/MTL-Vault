@@ -16,5 +16,7 @@ data class TtsHighlightState(
     val sentenceEnd: Int = 0,
     val isSentenceLevel: Boolean = true,
     /** Total characters in the paragraph; lets the notification bar move smoothly within it. */
-    val paragraphLength: Int = 0
+    val paragraphLength: Int = 0,
+    /** Chapter ID that owns this highlight, preventing cross-chapter highlight bleed. */
+    val chapterId: String = ""
 )

@@ -17,7 +17,8 @@ import androidx.room.PrimaryKey
     ],
     indices = [
         Index(value = ["novelId"]),
-        Index(value = ["novelId", "orderIndex"])
+        Index(value = ["novelId", "orderIndex"]),
+        Index(value = ["updatedAt"])
     ]
 )
 data class ChapterEntity(

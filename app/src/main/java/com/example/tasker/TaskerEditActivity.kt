@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,9 +24,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,7 +36,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.MtlVaultApplication
 import com.example.data.model.NovelSummary
+import com.example.ui.theme.AppAppearance
+import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.MtlVaultTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /**
@@ -45,31 +51,64 @@ class TaskerEditActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val repository = (application as MtlVaultApplication).novelRepository
-        val previous = intent?.getBundleExtra(TaskerPlugin.EXTRA_BUNDLE)
-        val initialNovelId = previous?.getString(TaskerPlugin.KEY_NOVEL_ID)
-        val initialText = previous?.getString(TaskerPlugin.KEY_TEXT)
-            ?.takeIf { it.isNotBlank() } ?: TaskerPlugin.DEFAULT_TEXT_VARIABLE
+        val app = application as MtlVaultApplication
+        val repository = app.novelRepository
+        val previous = try {
+            intent?.getBundleExtra(TaskerPlugin.EXTRA_BUNDLE)
+        } catch (_: Exception) {
+            null
+        }
+        val initialNovelId = try {
+            previous?.getString(TaskerPlugin.KEY_NOVEL_ID)
+        } catch (_: Exception) {
+            null
+        }
+        val initialText = try {
+            previous?.getString(TaskerPlugin.KEY_TEXT)
+                ?.takeIf { it.isNotBlank() } ?: TaskerPlugin.DEFAULT_TEXT_VARIABLE
+        } catch (_: Exception) {
+            TaskerPlugin.DEFAULT_TEXT_VARIABLE
+        }
 
-        val initialChapter = if (previous != null && previous.containsKey(TaskerPlugin.KEY_CHAPTER)) {
-            previous.getString(TaskerPlugin.KEY_CHAPTER).orEmpty()
-        } else {
+        val initialChapter = try {
+            if (previous != null && previous.containsKey(TaskerPlugin.KEY_CHAPTER)) {
+                previous.getString(TaskerPlugin.KEY_CHAPTER).orEmpty()
+            } else {
+                TaskerPlugin.DEFAULT_CHAPTER_VARIABLE
+            }
+        } catch (_: Exception) {
             TaskerPlugin.DEFAULT_CHAPTER_VARIABLE
         }
 
         setContent {
-            MtlVaultTheme {
-                PickNovelDialog(
-                    loadNovels = { repository.getNovelSummaries().first() },
-                    initialNovelId = initialNovelId,
-                    initialText = initialText,
-                    initialChapter = initialChapter,
-                    onConfirm = { novel, text, chapter -> finishWithResult(novel, text, chapter) },
-                    onCancel = {
-                        setResult(RESULT_CANCELED)
-                        finish()
-                    }
-                )
+            val appearanceFlow = remember { app.settingsDataStore.appAppearanceFlow }
+            val appearance: AppAppearance? by appearanceFlow.collectAsState(initial = null)
+            val resolved = appearance
+            if (resolved != null) {
+                val systemDark = isSystemInDarkTheme()
+                val isDark = when (resolved.themeMode) {
+                    AppThemeMode.SYSTEM -> systemDark
+                    AppThemeMode.DARK -> true
+                    AppThemeMode.LIGHT -> false
+                }
+                MtlVaultTheme(
+                    darkTheme = isDark,
+                    mattePalette = resolved.mattePalette,
+                    fontPreset = resolved.fontPreset,
+                    dynamicColor = resolved.dynamicColor
+                ) {
+                    PickNovelDialog(
+                        loadNovels = { repository.getNovelSummaries().first() },
+                        initialNovelId = initialNovelId,
+                        initialText = initialText,
+                        initialChapter = initialChapter,
+                        onConfirm = { novel, text, chapter -> finishWithResult(novel, text, chapter) },
+                        onCancel = {
+                            setResult(RESULT_CANCELED)
+                            finish()
+                        }
+                    )
+                }
             }
         }
     }
@@ -94,14 +133,16 @@ private fun PickNovelDialog(
     onCancel: () -> Unit
 ) {
     var novels by remember { mutableStateOf<List<NovelSummary>?>(null) }
-    var selectedId by remember { mutableStateOf(initialNovelId) }
-    var text by remember { mutableStateOf(initialText) }
-    var chapter by remember { mutableStateOf(initialChapter) }
+    var selectedId by rememberSaveable { mutableStateOf(initialNovelId) }
+    var text by rememberSaveable { mutableStateOf(initialText) }
+    var chapter by rememberSaveable { mutableStateOf(initialChapter) }
 
     LaunchedEffect(Unit) {
         val list = try {
             loadNovels()
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             emptyList()
         }
         novels = list

@@ -118,8 +118,9 @@ fun ReaderSelectionPopup(
                     .coerceIn(8, (windowSize.width - popupContentSize.width - 8).coerceAtLeast(8))
                 val above = data.rect.top.toInt() - popupContentSize.height - 16
                 // If there is no room above, go below (leaving space for the selection handles)
-                val y = if (above > 96) above else data.rect.bottom.toInt() + 96
-                return IntOffset(x, y.coerceAtLeast(0))
+                val rawY = if (above > 96) above else data.rect.bottom.toInt() + 96
+                val maxY = (windowSize.height - popupContentSize.height - 8).coerceAtLeast(0)
+                return IntOffset(x, rawY.coerceIn(0, maxY))
             }
         }
     }

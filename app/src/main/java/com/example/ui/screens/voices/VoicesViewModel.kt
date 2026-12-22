@@ -9,12 +9,13 @@ import com.example.tts.TtsManager
 import com.example.tts.VoiceCast
 import com.example.tts.VoiceCastStore
 import com.example.data.preferences.SettingsDataStore
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -62,6 +63,7 @@ class VoicesViewModel(
     val state: StateFlow<VoicesUiState> = _state.asStateFlow()
 
     private var cast = VoiceCast()
+    private var refreshJob: Job? = null
 
     init {
         refresh()
@@ -69,7 +71,8 @@ class VoicesViewModel(
 
     /** Looks through the novel again for @Name tags and reloads the saved choices. */
     fun refresh() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _state.value = _state.value.copy(loading = true)
             val currentSettings = try {
                 settingsDataStore?.settingsFlow?.first()
@@ -90,9 +93,10 @@ class VoicesViewModel(
             val (loadedCast, migrated, rows) = withContext(Dispatchers.Default) {
                 val loaded = withContext(Dispatchers.IO) { activeStore.load(novelId) }
 
-                // The reader and speech only apply replacement rules when replacements are enabled
-                // for this novel, so only transform speaker names and migrate saved keys when enabled.
-                val rules = if (novel != null && novel.replacementsEnabled && novel.replacements.isNotBlank()) {
+                // The reader and speech only apply replacement rules when both global and per-novel
+                // replacements are enabled, so only transform speaker names and migrate saved keys then.
+                val globalReplacementsEnabled = currentSettings?.replacementsEnabled ?: true
+                val rules = if (novel != null && globalReplacementsEnabled && novel.replacementsEnabled && novel.replacements.isNotBlank()) {
                     try { ReplacementEngine.parseRules(novel.replacements) } catch (e: Exception) { emptyList() }
                 } else {
                     emptyList()

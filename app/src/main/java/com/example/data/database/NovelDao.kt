@@ -2,10 +2,9 @@ package com.example.data.database
 
 import androidx.room.Dao
 import androidx.room.Delete
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import com.example.data.database.entities.NovelEntity
 import com.example.data.model.NovelSummary
 import kotlinx.coroutines.flow.Flow
@@ -47,7 +46,7 @@ interface NovelDao {
     @Query("SELECT * FROM novels WHERE id = :id LIMIT 1")
     suspend fun getNovelByIdSync(id: String): NovelEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertNovel(novel: NovelEntity)
 
     @Update

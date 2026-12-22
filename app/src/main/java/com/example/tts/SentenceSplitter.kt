@@ -49,13 +49,20 @@ object SentenceSplitter {
         var i = sentenceStart
         while (i < len) {
             val c = text[i]
-            val isTerminator = c == '.' || c == '!' || c == '?' || c == '…' || c == '\u2026'
+            val isCjkTerminator = c == '。' || c == '！' || c == '？'
+            val isTerminator = c == '.' || c == '!' || c == '?' || c == '…' ||
+                    c == '۔' || c == '؟' || isCjkTerminator
 
             if (isTerminator) {
                 // Advance past repeated terminators like "..." or "!?!"
                 var termEnd = i
-                while (termEnd + 1 < len && (text[termEnd + 1] == '.' || text[termEnd + 1] == '!' || text[termEnd + 1] == '?' || text[termEnd + 1] == '…' || text[termEnd + 1] == '\u2026')) {
-                    termEnd++
+                while (termEnd + 1 < len) {
+                    val next = text[termEnd + 1]
+                    if (next == '.' || next == '!' || next == '?' || next == '…' ||
+                        next == '۔' || next == '؟' || next == '。' || next == '！' || next == '？'
+                    ) {
+                        termEnd++
+                    } else break
                 }
 
                 // Check for closing quotation marks or brackets immediately after terminator
@@ -64,21 +71,16 @@ object SentenceSplitter {
                     quoteEnd++
                 }
 
-                // Sentence break must be followed by whitespace or end of string
-                val isAtBoundary = (quoteEnd + 1 >= len) || text[quoteEnd + 1].isWhitespace()
+                // Sentence break must be followed by whitespace or end of string (CJK terminators don't require spaces)
+                val isAtBoundary = isCjkTerminator || (quoteEnd + 1 >= len) || text[quoteEnd + 1].isWhitespace()
 
                 if (isAtBoundary) {
                     var isFalseAlarm = false
 
                     // If terminator was a single dot (not ellipsis or exclamation/question)
                     if (c == '.' && termEnd == i) {
-                        // 1. Check if decimal: digit before dot AND digit after dot (e.g. 3.14)
-                        if (i > 0 && text[i - 1].isDigit() && i + 1 < len && text[i + 1].isDigit()) {
-                            isFalseAlarm = true
-                        }
-
-                        // 2. Check abbreviation or initial before dot
-                        if (!isFalseAlarm && i > 0) {
+                        // Check abbreviation or initial before dot
+                        if (i > 0) {
                             var wordStart = i - 1
                             while (wordStart >= sentenceStart && (text[wordStart].isLetter() || text[wordStart] == '.')) {
                                 wordStart--
@@ -106,14 +108,6 @@ object SentenceSplitter {
                                 } else {
                                     isFalseAlarm = true
                                 }
-                            }
-                        }
-
-                        // 3. Patterns like "A-14"
-                        if (!isFalseAlarm && i > 2 && text[i - 1].isLetterOrDigit() && text[i - 2] == '-') {
-                            // Check if inside a hyphenated token not intended as a sentence ending
-                            if (quoteEnd + 1 < len && !text[quoteEnd + 1].isWhitespace()) {
-                                isFalseAlarm = true
                             }
                         }
                     }

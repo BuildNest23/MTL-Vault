@@ -38,6 +38,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
@@ -64,6 +68,12 @@ fun UnifiedMiniPlayer(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var lastActiveState by remember { mutableStateOf<NowPlayingState?>(null) }
+    if (state.isActive) {
+        lastActiveState = state
+    }
+    val displayState = if (state.isActive) state else (lastActiveState ?: state)
+
     AnimatedVisibility(
         visible = state.isActive,
         enter = slideInVertically(
@@ -76,7 +86,7 @@ fun UnifiedMiniPlayer(
         ) + fadeOut(),
         modifier = modifier.fillMaxWidth()
     ) {
-        val isTts = state.source == NowPlayingSource.TTS
+        val isTts = displayState.source == NowPlayingSource.TTS
         val badgeContainer = if (isTts) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
@@ -121,8 +131,8 @@ fun UnifiedMiniPlayer(
                     ) {
                         if (isTts) {
                             EditorialBookCover(
-                                title = state.title,
-                                coverUri = state.coverUri,
+                                title = displayState.title,
+                                coverUri = displayState.coverUri,
                                 modifier = Modifier
                                     .width(36.dp)
                                     .height(48.dp),
@@ -131,8 +141,8 @@ fun UnifiedMiniPlayer(
                             )
                         } else {
                             AudioCover(
-                                title = state.title,
-                                coverUri = state.coverUri,
+                                title = displayState.title,
+                                coverUri = displayState.coverUri,
                                 modifier = Modifier.size(46.dp),
                                 cornerRadius = 10.dp,
                                 initialsSize = 15
@@ -144,7 +154,7 @@ fun UnifiedMiniPlayer(
                             verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Text(
-                                text = state.title,
+                                text = displayState.title,
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     fontSize = 14.sp,
                                     lineHeight = 19.sp,
@@ -188,16 +198,16 @@ fun UnifiedMiniPlayer(
                                 }
 
                                 val detailText = buildString {
-                                    append(state.subtitle)
-                                    if (!state.hasError && state.speedLabel.isNotBlank()) {
+                                    append(displayState.subtitle)
+                                    if (!displayState.hasError && displayState.speedLabel.isNotBlank()) {
                                         append("  ·  ")
-                                        append(state.speedLabel)
+                                        append(displayState.speedLabel)
                                     }
                                 }
                                 Text(
                                     text = detailText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (state.hasError) {
+                                    color = if (displayState.hasError) {
                                         MaterialTheme.colorScheme.error
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -227,7 +237,7 @@ fun UnifiedMiniPlayer(
                                         contentColor = MaterialTheme.colorScheme.onPrimary
                                     )
                                 ) {
-                                    if (state.isLoading) {
+                                    if (displayState.isLoading) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(18.dp),
                                             strokeWidth = 2.dp,
@@ -235,8 +245,8 @@ fun UnifiedMiniPlayer(
                                         )
                                     } else {
                                         Icon(
-                                            imageVector = if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                            contentDescription = if (state.isPlaying) "Pause playback" else "Resume playback",
+                                            imageVector = if (displayState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            contentDescription = if (displayState.isPlaying) "Pause playback" else "Resume playback",
                                             modifier = Modifier.size(22.dp)
                                         )
                                     }
@@ -260,12 +270,12 @@ fun UnifiedMiniPlayer(
                     }
 
                     LinearProgressIndicator(
-                        progress = { state.progress.coerceIn(0f, 1f) },
+                        progress = { displayState.progress.coerceIn(0f, 1f) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(3.dp)
                             .semantics {
-                                contentDescription = "Playback progress ${AudioFormat.percent(state.progress)} percent"
+                                contentDescription = "Playback progress ${AudioFormat.percent(displayState.progress)} percent"
                             },
                         color = progressColor,
                         trackColor = MaterialTheme.colorScheme.surfaceVariant,

@@ -104,18 +104,18 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Job
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -246,11 +246,13 @@ fun ReaderScreen(
             ?.firstOrNull { it.type == NovelAnnotationEntity.TYPE_BOOKMARK }
     }
 
+    val currentParagraphs by rememberUpdatedState(paragraphs)
     // Jump smoothly to a paragraph within the already-open chapter (e.g., tapping a bookmark in drawer)
     LaunchedEffect(Unit) {
         viewModel.scrollToParagraphEvent.collect { targetPara ->
-            if (paragraphs.isNotEmpty()) {
-                val clamped = targetPara.coerceIn(0, paragraphs.lastIndex)
+            val paras = currentParagraphs
+            if (paras.isNotEmpty()) {
+                val clamped = targetPara.coerceIn(0, paras.lastIndex)
                 lazyListState.scrollToItem(clamped + 1, 0)
             }
         }
@@ -347,6 +349,13 @@ fun ReaderScreen(
     // each other mid-animation (jitter), and nothing stopped them when the finger touched the list.
     // Now: only one auto-scroll job exists at a time, a touch cancels it immediately, and long jumps
     // (e.g. a new chapter opening far from the spoken paragraph) are instant instead of animated.
+    val density = LocalDensity.current
+    val pausedTopMarginPx = with(density) { 24.dp.toPx() }
+    val pausedBottomMarginPx = with(density) { 64.dp.toPx() }
+    val sentenceTopMarginPx = with(density) { 64.dp.toPx() }
+    val sentenceBottomMarginPx = with(density) { 140.dp.toPx() }
+    val sentenceNudgePx = with(density) { 16.dp.toPx() }
+
     val coroutineScope = rememberCoroutineScope()
     val autoScrollJob = remember { arrayOfNulls<Job>(1) }
     val autoScrollToken = remember { longArrayOf(0L) }
@@ -394,12 +403,15 @@ fun ReaderScreen(
         }
     }
 
+    val isTtsForThisChapter = chapter?.id != null &&
+        ttsInfo.chapterId == chapter?.id &&
+        (ttsInfo.state == com.example.tts.TtsState.PLAYING || ttsInfo.state == com.example.tts.TtsState.PAUSED)
+
     // Auto-scroll when TTS moves to a paragraph that is NOT on screen. Paragraphs that are already
     // visible are kept comfortably in view by the per-sentence scroller (onSentenceBoundsMeasured).
     LaunchedEffect(ttsInfo.currentChunkIndex, ttsInfo.chapterId, chapter?.id) {
         if (userIsScrolling()) return@LaunchedEffect
-        val active = ttsInfo.state == com.example.tts.TtsState.PLAYING || ttsInfo.state == com.example.tts.TtsState.PAUSED
-        if (active && ttsInfo.chapterId == chapter?.id) {
+        if (isTtsForThisChapter) {
             val targetItemIndex = ttsInfo.currentChunkIndex + 1
             if (targetItemIndex in 0 until (paragraphs.size + 2)) {
                 val layoutInfo = lazyListState.layoutInfo
@@ -408,8 +420,11 @@ fun ReaderScreen(
                     true
                 } else if (ttsInfo.state == com.example.tts.TtsState.PAUSED) {
                     // While paused no sentence highlight drives scrolling, so keep the old comfort check
-                    val topMargin = layoutInfo.viewportStartOffset + 50
-                    val bottomMargin = layoutInfo.viewportEndOffset - 140
+                    val rawTop = layoutInfo.viewportStartOffset + pausedTopMarginPx
+                    val rawBottom = layoutInfo.viewportEndOffset - pausedBottomMarginPx
+                    val viewportMid = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2f
+                    val topMargin = if (rawTop < rawBottom) rawTop else viewportMid
+                    val bottomMargin = if (rawTop < rawBottom) rawBottom else viewportMid
                     visibleItem.offset < topMargin || (visibleItem.offset + visibleItem.size) > bottomMargin
                 } else {
                     false
@@ -423,8 +438,8 @@ fun ReaderScreen(
     val ttsInfoNow = rememberUpdatedState(ttsInfo)
     val chapterIdNow = rememberUpdatedState(chapter?.id)
     val paragraphCountNow = rememberUpdatedState(paragraphs.size)
-    val activityOwner = context as? LifecycleOwner
-    DisposableEffect(activityOwner) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val info = ttsInfoNow.value
@@ -435,8 +450,8 @@ fun ReaderScreen(
                 }
             }
         }
-        activityOwner?.lifecycle?.addObserver(observer)
-        onDispose { activityOwner?.lifecycle?.removeObserver(observer) }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Rough "time left" for the player; recalculated whenever the spoken paragraph or speed changes
@@ -461,15 +476,18 @@ fun ReaderScreen(
         }
     }
 
-    val onSentenceBoundsMeasured: (Int, Float, Float) -> Unit = remember(lazyListState) {
+    val onSentenceBoundsMeasured: (Int, Float, Float) -> Unit = remember(lazyListState, density) {
         { paraIdx, sTop, sBottom ->
           if (!userIsScrolling()) {
             val targetItemIndex = paraIdx + 1
             val layoutInfo = lazyListState.layoutInfo
             val itemInfo = layoutInfo.visibleItemsInfo.find { it.index == targetItemIndex }
 
-            val topMargin = layoutInfo.viewportStartOffset + 140
-            val bottomMargin = layoutInfo.viewportEndOffset - 320
+            val rawTop = layoutInfo.viewportStartOffset + sentenceTopMarginPx
+            val rawBottom = layoutInfo.viewportEndOffset - sentenceBottomMarginPx
+            val viewportMid = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) / 2f
+            val topMargin = if (rawTop < rawBottom) rawTop else viewportMid
+            val bottomMargin = if (rawTop < rawBottom) rawBottom else viewportMid
 
             if (itemInfo == null) {
                 runAutoScroll { jumpToItem(targetItemIndex) }
@@ -478,12 +496,12 @@ fun ReaderScreen(
                 val screenBottom = itemInfo.offset + sBottom
 
                 if (screenTop < topMargin) {
-                    val delta = screenTop - topMargin - 40f
+                    val delta = screenTop - topMargin - sentenceNudgePx
                     runAutoScroll {
                         lazyListState.animateScrollBy(delta, androidx.compose.animation.core.tween(300))
                     }
                 } else if (screenBottom > bottomMargin) {
-                    val delta = screenBottom - bottomMargin + 40f
+                    val delta = screenBottom - bottomMargin + sentenceNudgePx
                     runAutoScroll {
                         lazyListState.animateScrollBy(delta, androidx.compose.animation.core.tween(300))
                     }
@@ -660,7 +678,7 @@ fun ReaderScreen(
 
             items(
                 count = paragraphs.size,
-                key = { paraIndex -> "para_$paraIndex" }
+                key = { paraIndex -> "${chapter?.id}_para_$paraIndex" }
             ) { paraIndex ->
                 val paragraph = paragraphs[paraIndex]
                 // Split one paragraph at a time, only when it is on screen. Splitting the whole chapter
@@ -674,6 +692,8 @@ fun ReaderScreen(
                     sentences = sentences,
                     paragraphAnnotations = paraAnnotations,
                     readerTheme = settings.theme,
+                    currentChapterId = chapter?.id,
+                    isTtsActiveForChapter = isTtsForThisChapter,
                     highlightStateFlow = viewModel.ttsHighlightState,
                     highlightColor = sentenceHighlightColor,
                     textStyle = paragraphTextStyle,
@@ -1232,10 +1252,16 @@ private fun ChapterDrawerContent(
                         )
                     }
                     IconButton(onClick = {
+                        val wasFilteringQuery = query.isNotBlank()
                         query = ""
                         searching = false
                         scope.launch {
-                            val idx = chapters.indexOfFirst { it.id == currentChapterId }
+                            val idx = if (wasFilteringQuery) {
+                                chapters.filter { ch -> !hideRead || !ch.read || ch.id == currentChapterId }
+                                    .indexOfFirst { it.id == currentChapterId }
+                            } else {
+                                currentIndex()
+                            }
                             if (idx >= 0) listState.animateScrollToItem(idx)
                         }
                     }) {
@@ -1364,6 +1390,8 @@ private fun ReaderParagraphItem(
     sentences: List<SentenceSpan>,
     paragraphAnnotations: List<NovelAnnotationEntity>,
     readerTheme: String,
+    currentChapterId: String?,
+    isTtsActiveForChapter: Boolean,
     highlightStateFlow: StateFlow<TtsHighlightState>,
     highlightColor: Color,
     textStyle: TextStyle,
@@ -1374,9 +1402,11 @@ private fun ReaderParagraphItem(
     onSentenceBoundsMeasured: (paraIndex: Int, sentenceTop: Float, sentenceBottom: Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val highlightRange by remember(paraIndex, highlightStateFlow) {
+    val highlightRange by remember(paraIndex, highlightStateFlow, currentChapterId, isTtsActiveForChapter) {
         highlightStateFlow.map<TtsHighlightState, Pair<Int, Int>?> { state ->
-            if (state.paragraphIndex == paraIndex) {
+            val chapterMatches = isTtsActiveForChapter &&
+                (state.chapterId.isEmpty() || state.chapterId == currentChapterId)
+            if (chapterMatches && state.paragraphIndex == paraIndex) {
                 Pair(state.sentenceStart, state.sentenceEnd)
             } else {
                 null
@@ -1396,17 +1426,20 @@ private fun ReaderParagraphItem(
             }
     }
 
-    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var textLayoutResult by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
 
-    // Keyed on the range ONLY: a background-color span never changes line geometry, so the
-    // existing layout is valid. Keying on textLayoutResult made every sentence scroll twice.
-    LaunchedEffect(highlightRange) {
+    // Keyed on the range and chapter-activity flag: a background-color span never changes line geometry,
+    // so the existing layout is valid. Keying on textLayoutResult made every sentence scroll twice.
+    LaunchedEffect(highlightRange, isTtsActiveForChapter) {
+        if (!isTtsActiveForChapter) return@LaunchedEffect
         val range = highlightRange ?: return@LaunchedEffect
         val layout = textLayoutResult
             ?: androidx.compose.runtime.snapshotFlow { textLayoutResult }
                 .filterNotNull().first()
-        val start = range.first.coerceIn(0, text.length)
-        val end = range.second.coerceIn(start, text.length)
+        val layoutLen = layout.layoutInput.text.length
+        if (layoutLen == 0) return@LaunchedEffect
+        val start = range.first.coerceIn(0, layoutLen)
+        val end = range.second.coerceIn(start, layoutLen)
         if (end > start) {
             val startLine = layout.getLineForOffset(start)
             val endLine = layout.getLineForOffset((end - 1).coerceAtLeast(start))
@@ -1495,17 +1528,19 @@ private fun ReaderParagraphItem(
                     .fillMaxWidth()
                     .drawBehind {
                         val layout = textLayoutResult ?: return@drawBehind
+                        val layoutLen = layout.layoutInput.text.length
+                        if (layoutLen == 0) return@drawBehind
                         for ((_, userRange, washColor) in resolvedHighlights) {
-                            val start = userRange.first.coerceIn(0, text.length)
-                            val end = (userRange.last + 1).coerceIn(start, text.length)
+                            val start = userRange.first.coerceIn(0, layoutLen)
+                            val end = (userRange.last + 1).coerceIn(start, layoutLen)
                             if (end > start) {
                                 drawPath(layout.getPathForRange(start, end), washColor)
                             }
                         }
                         val ttsRange = highlightRange
-                        if (ttsRange != null) {
-                            val start = ttsRange.first.coerceIn(0, text.length)
-                            val end = ttsRange.second.coerceIn(start, text.length)
+                        if (isTtsActiveForChapter && ttsRange != null) {
+                            val start = ttsRange.first.coerceIn(0, layoutLen)
+                            val end = ttsRange.second.coerceIn(start, layoutLen)
                             if (end > start) {
                                 drawPath(layout.getPathForRange(start, end), highlightColor)
                             }

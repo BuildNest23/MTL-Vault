@@ -93,7 +93,8 @@ private fun statusLine(book: AudioBookEntity): String = when {
 fun AudiobooksScreen(
     viewModel: AudiobooksViewModel,
     onOpenBook: (bookId: String) -> Unit,
-    onAddBook: () -> Unit
+    onAddBook: () -> Unit,
+    onPlayBook: (String) -> Unit = onOpenBook
 ) {
     val shelf by viewModel.uiState.collectAsStateWithLifecycle()
     val continueBook by viewModel.continueBook.collectAsStateWithLifecycle()
@@ -150,7 +151,8 @@ fun AudiobooksScreen(
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         ContinueListeningHeroCard(
                             book = resume,
-                            onClick = { onOpenBook(resume.id) }
+                            onClick = { onOpenBook(resume.id) },
+                            onPlay = { onPlayBook(resume.id) }
                         )
                     }
                 }
@@ -276,7 +278,11 @@ fun AudiobooksScreen(
 }
 
 @Composable
-private fun ContinueListeningHeroCard(book: AudioBookEntity, onClick: () -> Unit) {
+private fun ContinueListeningHeroCard(
+    book: AudioBookEntity,
+    onClick: () -> Unit,
+    onPlay: () -> Unit
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -348,7 +354,7 @@ private fun ContinueListeningHeroCard(book: AudioBookEntity, onClick: () -> Unit
                     )
                 }
                 FilledIconButton(
-                    onClick = onClick,
+                    onClick = onPlay,
                     modifier = Modifier.size(48.dp),
                     shape = CircleShape,
                     colors = IconButtonDefaults.filledIconButtonColors(

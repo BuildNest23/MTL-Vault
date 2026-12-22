@@ -10,25 +10,27 @@ import com.example.data.database.entities.NovelShelfCrossRef
 import com.example.data.database.entities.ShelfEntity
 import com.example.data.model.NovelSearchHit
 import com.example.data.model.NovelSummary
+import com.example.data.preferences.SettingsDataStore
 import com.example.data.remote.AniListClient
 import com.example.data.repository.NovelRepository
-import com.example.data.preferences.SettingsDataStore
 import com.example.importexport.ChapterSplitter
 import com.example.importexport.EpubParser
+import com.example.importexport.TextFileDecoder
+import com.example.tts.TtsManager
+import com.example.tts.TtsState
 import com.example.tts.VoiceCastStore
 import com.example.ui.components.evictNovelCoverCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,7 +43,8 @@ sealed class LibraryEvent {
 
 class LibraryViewModel(
     private val repository: NovelRepository,
-    private val settingsDataStore: SettingsDataStore? = null
+    private val settingsDataStore: SettingsDataStore? = null,
+    private val ttsManager: TtsManager? = null
 ) : ViewModel() {
 
     val novels: StateFlow<List<NovelSummary>> = repository.getNovelSummaries()
@@ -60,8 +63,8 @@ class LibraryViewModel(
             initialValue = 2
         )
 
-    private val _events = MutableSharedFlow<LibraryEvent>()
-    val events: SharedFlow<LibraryEvent> = _events.asSharedFlow()
+    private val _events = Channel<LibraryEvent>(Channel.BUFFERED)
+    val events: Flow<LibraryEvent> = _events.receiveAsFlow()
 
     val shelves: StateFlow<List<ShelfEntity>> = repository.observeShelves()
         .stateIn(
@@ -93,6 +96,11 @@ class LibraryViewModel(
 
     private val _pendingImportText = MutableStateFlow<String?>(null)
     val pendingImportText: StateFlow<String?> = _pendingImportText.asStateFlow()
+
+    private val _pendingImportWordCount = MutableStateFlow(0)
+    val pendingImportWordCount: StateFlow<Int> = _pendingImportWordCount.asStateFlow()
+
+    private var importWordCountJob: Job? = null
 
     private val _targetNovelId = MutableStateFlow<String?>(null)
 
@@ -151,7 +159,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             val created = repository.createShelf(name)
             if (created != null) {
-                _events.emit(LibraryEvent.ShowToast("Shelf \"${created.name}\" created."))
+                _events.send(LibraryEvent.ShowToast("Shelf \"${created.name}\" created."))
             }
         }
     }
@@ -161,7 +169,7 @@ class LibraryViewModel(
             val created = repository.createShelf(name)
             if (created != null) {
                 repository.toggleNovelShelf(novelId, created.id)
-                _events.emit(LibraryEvent.ShowToast("Added to \"${created.name}\"."))
+                _events.send(LibraryEvent.ShowToast("Added to \"${created.name}\"."))
             }
         }
     }
@@ -169,14 +177,14 @@ class LibraryViewModel(
     fun renameShelf(shelfId: String, newName: String) {
         viewModelScope.launch {
             repository.renameShelf(shelfId, newName)
-            _events.emit(LibraryEvent.ShowToast("Shelf renamed."))
+            _events.send(LibraryEvent.ShowToast("Shelf renamed."))
         }
     }
 
     fun deleteShelf(shelfId: String) {
         viewModelScope.launch {
             repository.deleteShelf(shelfId)
-            _events.emit(LibraryEvent.ShowToast("Shelf removed."))
+            _events.send(LibraryEvent.ShowToast("Shelf removed."))
         }
     }
 
@@ -199,8 +207,8 @@ class LibraryViewModel(
     fun loadSampleNovel() {
         viewModelScope.launch {
             val novelId = repository.createSampleNovel()
-            _events.emit(LibraryEvent.ShowToast("Sample novel added!"))
-            _events.emit(LibraryEvent.OpenNovel(novelId))
+            _events.send(LibraryEvent.ShowToast("Sample novel added!"))
+            _events.send(LibraryEvent.OpenNovel(novelId))
         }
     }
 
@@ -208,8 +216,8 @@ class LibraryViewModel(
         if (title.isBlank()) return
         viewModelScope.launch {
             val novelId = repository.createNovel(title = title.trim())
-            _events.emit(LibraryEvent.ShowToast("Novel created."))
-            _events.emit(LibraryEvent.OpenNovel(novelId))
+            _events.send(LibraryEvent.ShowToast("Novel created."))
+            _events.send(LibraryEvent.OpenNovel(novelId))
         }
     }
 
@@ -223,7 +231,7 @@ class LibraryViewModel(
         if (fetchRunning) return
         val targets = novels.value.filter { it.coverUri.isNullOrBlank() || it.description.isBlank() }
         if (targets.isEmpty()) {
-            viewModelScope.launch { _events.emit(LibraryEvent.ShowToast("All novels already have a cover and description.")) }
+            viewModelScope.launch { _events.send(LibraryEvent.ShowToast("All novels already have a cover and description.")) }
             return
         }
         fetchRunning = true
@@ -231,13 +239,14 @@ class LibraryViewModel(
         viewModelScope.launch {
             var updated = 0
             try {
-                _events.emit(LibraryEvent.ShowToast("Fetching info for ${targets.size} novel(s)..."))
+                _events.send(LibraryEvent.ShowToast("Fetching info for ${targets.size} novel(s)..."))
                 for ((index, novel) in targets.withIndex()) {
                     val meta = AniListClient.search(novel.title)
                     if (meta != null) {
                         var coverUri = novel.coverUri
                         if (coverUri.isNullOrBlank() && meta.coverUrl != null) {
-                            val file = File(appContext.filesDir, "covers/${novel.id}_${System.currentTimeMillis()}.jpg")
+                            val safeId = novel.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+                            val file = File(appContext.filesDir, "covers/${safeId}_${System.currentTimeMillis()}.jpg")
                             if (AniListClient.downloadImage(meta.coverUrl, file)) {
                                 coverUri = Uri.fromFile(file).toString()
                             }
@@ -249,15 +258,15 @@ class LibraryViewModel(
                             updated++
                         }
                     }
-                    if (index < targets.lastIndex) kotlinx.coroutines.delay(800) // stay under AniList rate limit
+                    if (index < targets.lastIndex) delay(800) // stay under AniList rate limit
                 }
-                _events.emit(LibraryEvent.ShowToast(
+                _events.send(LibraryEvent.ShowToast(
                     if (updated > 0) "Updated $updated novel(s)." else "No matches found online."
                 ))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _events.emit(LibraryEvent.ShowToast(
+                _events.send(LibraryEvent.ShowToast(
                     if (updated > 0) "Updated $updated novel(s), then stopped: ${e.localizedMessage}"
                     else "Fetch failed: ${e.localizedMessage}"
                 ))
@@ -280,7 +289,7 @@ class LibraryViewModel(
                 ?: chapters.firstOrNull { !it.read }?.id
                 ?: chapters.firstOrNull()?.id
             if (chapterId == null) {
-                _events.emit(LibraryEvent.ShowToast("This novel has no chapters yet."))
+                _events.send(LibraryEvent.ShowToast("This novel has no chapters yet."))
             }
             onResult(chapterId)
         }
@@ -290,7 +299,7 @@ class LibraryViewModel(
     fun setAllChaptersRead(novel: NovelSummary, read: Boolean) {
         viewModelScope.launch {
             repository.setAllChaptersRead(novel.id, read)
-            _events.emit(
+            _events.send(
                 LibraryEvent.ShowToast(
                     if (read) "\"${novel.title}\": all chapters marked as read."
                     else "\"${novel.title}\": all chapters marked as unread."
@@ -303,13 +312,19 @@ class LibraryViewModel(
     fun deleteNovel(context: Context, novel: NovelSummary) {
         val appContext = context.applicationContext
         viewModelScope.launch {
+            val ttsInfo = ttsManager?.playbackInfo?.value
+            if (ttsInfo != null && ttsInfo.novelId == novel.id &&
+                (ttsInfo.state == TtsState.PLAYING || ttsInfo.state == TtsState.PAUSED)
+            ) {
+                ttsManager.stop()
+            }
             repository.deleteNovel(novel.id)
             withContext(Dispatchers.IO) {
                 CoverStorage.deleteOwnCover(appContext, novel.coverUri)
                 VoiceCastStore.deleteAllForNovel(appContext, novel.id)
             }
             evictNovelCoverCache(novel.coverUri)
-            _events.emit(LibraryEvent.ShowToast("\"${novel.title}\" deleted."))
+            _events.send(LibraryEvent.ShowToast("\"${novel.title}\" deleted."))
         }
     }
 
@@ -360,7 +375,7 @@ class LibraryViewModel(
                     coverUri = coverUri
                 )
             )
-            _events.emit(
+            _events.send(
                 LibraryEvent.ShowToast(
                     if (coverProblem) "Saved, but that image couldn't be read." else "Novel updated."
                 )
@@ -368,9 +383,21 @@ class LibraryViewModel(
         }
     }
 
-    fun startTextImport(novelId: String?, text: String) {
+    private fun setPendingImportText(novelId: String?, text: String) {
         _targetNovelId.value = novelId
         _pendingImportText.value = text
+        _pendingImportWordCount.value = 0
+        importWordCountJob?.cancel()
+        importWordCountJob = viewModelScope.launch {
+            val count = withContext(Dispatchers.Default) {
+                ChapterSplitter.countWords(text)
+            }
+            _pendingImportWordCount.value = count
+        }
+    }
+
+    fun startTextImport(novelId: String?, text: String) {
+        setPendingImportText(novelId, text)
     }
 
     fun startFileImport(context: Context, novelId: String?, uri: Uri) {
@@ -385,7 +412,7 @@ class LibraryViewModel(
                     }
 
                     if (epub.chapters.isEmpty()) {
-                        _events.emit(LibraryEvent.ShowToast("No readable chapters found in EPUB."))
+                        _events.send(LibraryEvent.ShowToast("No readable chapters found in EPUB."))
                         return@launch
                     }
 
@@ -400,27 +427,34 @@ class LibraryViewModel(
                     }
 
                     val count = repository.importChapters(effectiveNovelId, epub.chapters)
-                    _events.emit(LibraryEvent.ShowToast("Imported \"${epub.title}\" with $count chapters."))
-                    _events.emit(LibraryEvent.OpenNovel(effectiveNovelId))
+                    _events.send(LibraryEvent.ShowToast("Imported \"${epub.title}\" with $count chapters."))
+                    _events.send(LibraryEvent.OpenNovel(effectiveNovelId))
                 } else {
-                    // Plain text / TXT Import Flow
-                    // Read off the main thread; strip a UTF-8 BOM so the first heading is still detected
-                    val content = withContext(Dispatchers.IO) {
+                    // Plain text / TXT Import Flow with 25 MB cap to avoid OOM
+                    val boundedBytes = withContext(Dispatchers.IO) {
                         context.contentResolver.openInputStream(uri)?.use { input ->
-                            com.example.importexport.TextFileDecoder.decode(input.readBytes())
-                        } ?: ""
-                    }.removePrefix("\uFEFF")
+                            TextFileDecoder.readBoundedBytes(input, TextFileDecoder.MAX_TEXT_FILE_BYTES)
+                        } ?: ByteArray(0)
+                    }
+                    if (boundedBytes == null) {
+                        _events.send(LibraryEvent.ShowToast("File is too large to import as text (max 25 MB)."))
+                        return@launch
+                    }
+                    val content = withContext(Dispatchers.Default) {
+                        TextFileDecoder.decode(boundedBytes).removePrefix("\uFEFF")
+                    }
 
                     if (content.isBlank()) {
-                        _events.emit(LibraryEvent.ShowToast("The selected file is empty."))
+                        _events.send(LibraryEvent.ShowToast("The selected file is empty."))
                         return@launch
                     }
 
-                    _targetNovelId.value = novelId
-                    _pendingImportText.value = content
+                    setPendingImportText(novelId, content)
                 }
+            } catch (_: OutOfMemoryError) {
+                _events.send(LibraryEvent.ShowToast("File is too large for available memory."))
             } catch (e: Exception) {
-                _events.emit(LibraryEvent.ShowToast("Failed to read file: ${e.localizedMessage}"))
+                _events.send(LibraryEvent.ShowToast("Failed to read file: ${e.localizedMessage}"))
             }
         }
     }
@@ -445,9 +479,7 @@ class LibraryViewModel(
                 }
 
                 if (chunks.isEmpty()) {
-                    _events.emit(LibraryEvent.ShowToast("No chapters detected."))
-                    _pendingImportText.value = null
-                    _targetNovelId.value = null
+                    _events.send(LibraryEvent.ShowToast("No chapters detected. Try a different marker or split mode."))
                     return@launch
                 }
 
@@ -459,16 +491,14 @@ class LibraryViewModel(
                 }
 
                 val importedCount = repository.importChapters(effectiveNovelId, chunks)
-                _events.emit(LibraryEvent.ShowToast("Imported $importedCount chapter(s)."))
-                _pendingImportText.value = null
-                _targetNovelId.value = null
-                _events.emit(LibraryEvent.OpenNovel(effectiveNovelId))
+                _events.send(LibraryEvent.ShowToast("Imported $importedCount chapter(s)."))
+                cancelImport()
+                _events.send(LibraryEvent.OpenNovel(effectiveNovelId))
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _pendingImportText.value = null
-                _targetNovelId.value = null
-                _events.emit(LibraryEvent.ShowToast("Import failed: ${e.localizedMessage}"))
+                cancelImport()
+                _events.send(LibraryEvent.ShowToast("Import failed: ${e.localizedMessage}"))
             } finally {
                 importRunning = false
             }
@@ -476,7 +506,9 @@ class LibraryViewModel(
     }
 
     fun cancelImport() {
+        importWordCountJob?.cancel()
         _pendingImportText.value = null
+        _pendingImportWordCount.value = 0
         _targetNovelId.value = null
     }
 

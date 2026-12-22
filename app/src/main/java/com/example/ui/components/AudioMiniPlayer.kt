@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
@@ -12,8 +13,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,12 +26,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private const val MAX_COVER_DISPLAY_SIDE = 512
 
 /** Keeps recently shown covers in memory so scrolling the shelf does not decode them again. */
 private object CoverCache : LruCache<String, ImageBitmap>(8 * 1024 * 1024) {
@@ -41,13 +48,41 @@ fun evictAudioCoverCache(address: String?) {
     }
 }
 
-private fun decodeCover(address: String): ImageBitmap? {
+private fun calculateInSampleSize(width: Int, height: Int, maxSide: Int): Int {
+    var sample = 1
+    val longSide = maxOf(width, height)
+    while (longSide / sample > maxSide) {
+        sample *= 2
+    }
+    return sample
+}
+
+private fun decodeCover(context: Context, address: String): ImageBitmap? {
     CoverCache.get(address)?.let { return it }
     return try {
-        val path = Uri.parse(address).path ?: return null
-        // Saved covers are at most 800 px. Half size is plenty for the shelf and the mini-player.
-        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
-        val bitmap = BitmapFactory.decodeFile(path, options) ?: return null
+        val uri = Uri.parse(address)
+        val bitmap = if (uri.scheme == "content") {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return null
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, MAX_COVER_DISPLAY_SIDE)
+            }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, options)
+            }
+        } else {
+            val path = uri.path ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, MAX_COVER_DISPLAY_SIDE)
+            }
+            BitmapFactory.decodeFile(path, options)
+        } ?: return null
         val image = bitmap.asImageBitmap()
         CoverCache.put(address, image)
         image
@@ -79,8 +114,16 @@ fun AudioCover(
     cornerRadius: Dp = 10.dp,
     initialsSize: Int = 16
 ) {
-    val picture by produceState<ImageBitmap?>(initialValue = coverUri?.let { CoverCache.get(it) }, coverUri) {
-        value = if (coverUri.isNullOrBlank()) null else withContext(Dispatchers.IO) { decodeCover(coverUri) }
+    val appContext = LocalContext.current.applicationContext
+    var picture by remember(coverUri) {
+        mutableStateOf(coverUri?.takeIf { it.isNotBlank() }?.let { CoverCache.get(it) })
+    }
+    LaunchedEffect(coverUri) {
+        if (coverUri.isNullOrBlank()) {
+            picture = null
+        } else if (picture == null) {
+            picture = withContext(Dispatchers.IO) { decodeCover(appContext, coverUri) }
+        }
     }
     val (topCloth, bottomCloth) = bookplateColorsFor(title)
 

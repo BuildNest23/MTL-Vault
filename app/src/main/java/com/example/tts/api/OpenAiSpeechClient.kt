@@ -2,17 +2,23 @@ package com.example.tts.api
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Error from an OpenAI-compatible speech server. */
 class ApiSpeechException(message: String, val httpCode: Int? = null) : IOException(message)
@@ -66,6 +72,25 @@ class OpenAiSpeechClient(
         return if (k.isNotEmpty()) header("Authorization", "Bearer $k") else this
     }
 
+    private suspend fun executeCancellable(request: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = http.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+
     /** Returns MP3 bytes for [text] spoken by [voice]. */
     suspend fun synthesize(text: String, voice: String): ByteArray = withContext(Dispatchers.IO) {
         val endpoint = buildEndpoint("/v1/audio/speech")
@@ -92,14 +117,14 @@ class OpenAiSpeechClient(
         throw last ?: ApiSpeechException("Speech request failed")
     }
 
-    private fun requestOnce(endpoint: HttpUrl, body: String): ByteArray {
+    private suspend fun requestOnce(endpoint: HttpUrl, body: String): ByteArray {
         val request = Request.Builder()
             .url(endpoint)
             .auth()
             .post(body.toRequestBody("application/json".toMediaType()))
             .build()
         try {
-            http.newCall(request).execute().use { response ->
+            executeCancellable(request).use { response ->
                 if (!response.isSuccessful) {
                     val raw = response.body?.string().orEmpty()
                     val msg = try {
@@ -116,6 +141,17 @@ class OpenAiSpeechClient(
                         else -> "Speech server error ${response.code}"
                     }
                     throw ApiSpeechException(if (msg.isBlank()) hint else "$hint: ${msg.take(160)}", response.code)
+                }
+                val contentType = response.header("Content-Type").orEmpty().lowercase()
+                if (contentType.startsWith("text/") ||
+                    contentType.contains("application/json") ||
+                    contentType.contains("application/xml") ||
+                    contentType.contains("application/xhtml")
+                ) {
+                    throw ApiSpeechException(
+                        "Speech server returned non-audio content ($contentType)",
+                        200
+                    )
                 }
                 val bytes = response.body?.bytes() ?: ByteArray(0)
                 if (bytes.size < 64) throw ApiSpeechException("Speech server returned no audio", 200)
@@ -137,7 +173,7 @@ class OpenAiSpeechClient(
         }
         val request = Request.Builder().url(endpoint).auth().get().build()
         try {
-            http.newCall(request).execute().use { response ->
+            executeCancellable(request).use { response ->
                 if (!response.isSuccessful) return@withContext emptyList<String>()
                 parseVoices(response.body?.string().orEmpty())
             }
@@ -174,7 +210,12 @@ class OpenAiSpeechClient(
     }
 
     fun close() {
-        http.dispatcher.executorService.shutdown()
-        http.connectionPool.evictAll()
+        try {
+            http.dispatcher.cancelAll()
+            http.dispatcher.executorService.shutdown()
+            http.connectionPool.evictAll()
+        } catch (_: Exception) {
+            // best effort
+        }
     }
 }

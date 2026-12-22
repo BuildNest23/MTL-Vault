@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -55,6 +54,7 @@ fun ChapterEditorScreen(
     val content by viewModel.content.collectAsStateWithLifecycle()
     val wordCount by viewModel.wordCount.collectAsStateWithLifecycle()
     val hasUnsavedChanges by viewModel.hasUnsavedChanges.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val isSaving by viewModel.isSaving.collectAsStateWithLifecycle()
 
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -86,7 +86,7 @@ fun ChapterEditorScreen(
                 actions = {
                     Button(
                         onClick = { viewModel.saveChapter() },
-                        enabled = !isSaving,
+                        enabled = !isSaving && !isLoading,
                         modifier = Modifier
                             .padding(end = 8.dp)
                             .testTag("editor_save_button"),
@@ -110,7 +110,6 @@ fun ChapterEditorScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp)
                 .imePadding()
-                .navigationBarsPadding()
         ) {
             Spacer(modifier = Modifier.height(8.dp))
 

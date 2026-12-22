@@ -8,17 +8,17 @@ import com.example.data.model.NovelSummary
 import com.example.data.repository.AudioRepository
 import com.example.data.repository.NovelRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,8 +50,8 @@ class StatsViewModel(
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
-    private val _events = MutableSharedFlow<StatsEvent>()
-    val events: SharedFlow<StatsEvent> = _events.asSharedFlow()
+    private val _events = Channel<StatsEvent>(Channel.BUFFERED)
+    val events: Flow<StatsEvent> = _events.receiveAsFlow()
 
     private val refreshTrigger = MutableStateFlow(0L)
 
@@ -98,9 +98,9 @@ class StatsViewModel(
                 } else {
                     "Stats refreshed and up to date."
                 }
-                _events.emit(StatsEvent.ShowToast(message))
+                _events.send(StatsEvent.ShowToast(message))
             } catch (e: Exception) {
-                _events.emit(StatsEvent.ShowToast("Couldn't refresh stats: ${e.localizedMessage}"))
+                _events.send(StatsEvent.ShowToast("Couldn't refresh stats: ${e.localizedMessage}"))
             } finally {
                 _isRefreshing.value = false
             }

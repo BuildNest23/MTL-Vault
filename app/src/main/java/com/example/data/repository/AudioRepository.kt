@@ -91,6 +91,9 @@ class AudioRepository(
     /** Removes the book and its listening stats from the app. The audio files on the phone are left alone. */
     suspend fun deleteBook(bookId: String) = audioDao.deleteBookAndStats(bookId)
 
+    /** Removes all audiobooks, files, chapters, bookmarks, and listening stats in one transaction. */
+    suspend fun deleteAllData() = audioDao.deleteAllAudioData()
+
     suspend fun updateDetails(bookId: String, title: String, author: String, narrator: String) {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return
@@ -141,28 +144,7 @@ class AudioRepository(
      */
     suspend fun correctFileDuration(bookId: String, fileId: String, durationMs: Long) {
         if (durationMs <= 0L) return
-
-        audioDao.updateFileDuration(fileId, durationMs)
-        val files = audioDao.getFiles(bookId)
-        audioDao.updateTotalDuration(bookId, files.sumOf { it.durationMs }, timeProvider())
-
-        val chapters = audioDao.getChapters(bookId)
-        val lastInFile = chapters.lastOrNull { it.fileId == fileId }
-        var changed = false
-        val fixed = chapters.map { chapter ->
-            if (chapter.fileId != fileId) return@map chapter
-            var end = chapter.endMs
-            if (end > durationMs) end = durationMs
-            if (chapter.id == lastInFile?.id && end < durationMs) end = durationMs
-            end = end.coerceAtLeast(chapter.startMs)
-            if (end != chapter.endMs) {
-                changed = true
-                chapter.copy(endMs = end)
-            } else {
-                chapter
-            }
-        }
-        if (changed) audioDao.replaceChapters(bookId, fixed)
+        audioDao.correctFileDuration(bookId, fileId, durationMs, timeProvider())
     }
 
     // ============================================================ Chapters
@@ -183,29 +165,15 @@ class AudioRepository(
      * Starts a new chapter at [positionMs] inside the file [fileId]. The chapter the position
      * is in is cut in two. Returns false if the spot is too close to an existing chapter edge.
      */
-    suspend fun addChapterAt(bookId: String, fileId: String, positionMs: Long, title: String): Boolean {
-        val chapters = audioDao.getChapters(bookId)
-        val updated = insertChapterAt(
-            chapters = chapters,
-            fileId = fileId,
-            positionMs = positionMs,
-            title = title.trim().ifEmpty { "Chapter ${chapters.size + 1}" },
-            newId = UUID.randomUUID().toString()
-        ) ?: return false
-        audioDao.replaceChapters(bookId, updated)
-        return true
-    }
+    suspend fun addChapterAt(bookId: String, fileId: String, positionMs: Long, title: String): Boolean =
+        audioDao.addChapterAt(bookId, fileId, positionMs, title, UUID.randomUUID().toString())
 
     /**
      * Removes a chapter by merging its time into the chapter next to it, so no audio is left
      * without a chapter. Returns false if it is the only chapter of its file.
      */
-    suspend fun removeChapter(bookId: String, chapterId: String): Boolean {
-        val chapters = audioDao.getChapters(bookId)
-        val updated = removeChapterMerging(chapters, chapterId) ?: return false
-        audioDao.replaceChapters(bookId, updated)
-        return true
-    }
+    suspend fun removeChapter(bookId: String, chapterId: String): Boolean =
+        audioDao.removeChapter(bookId, chapterId)
 
     // ============================================================ Bookmarks
 
@@ -235,12 +203,8 @@ class AudioRepository(
     suspend fun deleteBookmark(bookmarkId: String) = audioDao.deleteBookmark(bookmarkId)
 
     /** Turns a bookmark into a chapter start. Returns false if a chapter can't start there. */
-    suspend fun bookmarkToChapter(bookmarkId: String, title: String): Boolean {
-        val bookmark = audioDao.getBookmark(bookmarkId) ?: return false
-        val file = audioDao.getFiles(bookmark.bookId).firstOrNull { it.orderIndex == bookmark.fileIndex }
-            ?: return false
-        return addChapterAt(bookmark.bookId, file.id, bookmark.positionMs, title)
-    }
+    suspend fun bookmarkToChapter(bookmarkId: String, title: String): Boolean =
+        audioDao.bookmarkToChapter(bookmarkId, title, UUID.randomUUID().toString())
 
     // ============================================================ Listening stats
 
@@ -381,6 +345,65 @@ class AudioRepository(
             }
             result.removeAt(index)
             return renumber(result)
+        }
+
+        /**
+         * Clamps chapter bounds for [fileId] to [0, durationMs], drops chapters starting at or
+         * past [durationMs] (preserving at least one chapter if all were past EOF), and extends
+         * the last surviving chapter of [fileId] to [durationMs]. Returns null if nothing changed.
+         */
+        fun adjustChaptersForFileDuration(
+            chapters: List<AudioChapterEntity>,
+            fileId: String,
+            durationMs: Long
+        ): List<AudioChapterEntity>? {
+            if (durationMs <= 0L) return null
+            val fileChapters = chapters.filter { it.fileId == fileId }
+            if (fileChapters.isEmpty()) return null
+
+            val survivingIds = fileChapters
+                .filter { it.startMs < durationMs }
+                .map { it.id }
+                .toHashSet()
+            // Never wipe every chapter of the file; clamp the first one to the full file length.
+            val fallbackSingleId = if (survivingIds.isEmpty()) fileChapters.first().id else null
+            val lastSurvivingId = if (fallbackSingleId != null) {
+                fallbackSingleId
+            } else {
+                fileChapters.last { it.id in survivingIds }.id
+            }
+
+            val adjusted = mutableListOf<AudioChapterEntity>()
+            for (chapter in chapters) {
+                if (chapter.fileId != fileId) {
+                    adjusted.add(chapter)
+                    continue
+                }
+                if (fallbackSingleId != null) {
+                    if (chapter.id == fallbackSingleId) {
+                        adjusted.add(chapter.copy(startMs = 0L, endMs = durationMs))
+                    }
+                    continue
+                }
+                if (chapter.id !in survivingIds) continue
+
+                val start = chapter.startMs.coerceIn(0L, durationMs)
+                val end = if (chapter.id == lastSurvivingId) {
+                    durationMs
+                } else {
+                    chapter.endMs.coerceIn(start, durationMs)
+                }
+                adjusted.add(
+                    if (start != chapter.startMs || end != chapter.endMs) {
+                        chapter.copy(startMs = start, endMs = end)
+                    } else {
+                        chapter
+                    }
+                )
+            }
+
+            val renumbered = renumber(adjusted)
+            return if (renumbered == chapters) null else renumbered
         }
     }
 }

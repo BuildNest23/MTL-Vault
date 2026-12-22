@@ -53,13 +53,7 @@ fun locateSelectionInParagraphs(
     findIn(paragraphs.indices, ignoreCase = false)?.let { return it }
     findIn(paragraphs.indices, ignoreCase = true)?.let { return it }
 
-    val fallbackIdx = validVisible.firstOrNull() ?: 0
-    return LocatedSelection(
-        paragraphIndex = fallbackIdx,
-        startOffset = 0,
-        endOffset = paragraphs[fallbackIdx].length,
-        quoteText = primarySnippet.take(300)
-    )
+    return null
 }
 
 /**

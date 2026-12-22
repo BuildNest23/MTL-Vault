@@ -1,9 +1,11 @@
 package com.example.ui.navigation
 
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.content.Intent
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -11,19 +13,17 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.LifecycleOwner
-import com.example.tts.TtsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -33,6 +33,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.MtlVaultApplication
 import com.example.audio.NowPlayingSource
+import com.example.tts.TtsState
 import com.example.ui.components.MtlBottomBar
 import com.example.ui.components.MtlNavigationRail
 import com.example.ui.components.UnifiedMiniPlayer
@@ -51,15 +52,13 @@ import com.example.ui.screens.library.LibraryViewModel
 import com.example.ui.screens.reader.ReaderScreen
 import com.example.ui.screens.reader.ReaderViewModel
 import com.example.ui.screens.replacements.ReplacementsScreen
-import com.example.ui.screens.voices.VoicesScreen
-import com.example.ui.screens.voices.VoicesViewModel
 import com.example.ui.screens.replacements.ReplacementsViewModel
-import com.example.ui.screens.stats.StatsScreen
-import com.example.ui.screens.stats.StatsViewModel
 import com.example.ui.screens.settings.SettingsScreen
 import com.example.ui.screens.settings.SettingsViewModel
-
-import android.content.Intent
+import com.example.ui.screens.stats.StatsScreen
+import com.example.ui.screens.stats.StatsViewModel
+import com.example.ui.screens.voices.VoicesScreen
+import com.example.ui.screens.voices.VoicesViewModel
 
 /**
  * ViewModels are now owned by each navigation back-stack entry (not by `remember`), so they survive
@@ -94,8 +93,12 @@ fun MtlVaultNavGraph(
         val chapterId = info.chapterId
         if (ttsActive && !novelId.isNullOrBlank() && !chapterId.isNullOrBlank()) {
             try {
-                navController.navigate(Screen.NovelDetail.createRoute(novelId))
-                navController.navigate(Screen.Reader.createRoute(novelId, chapterId))
+                navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
+                    launchSingleTop = true
+                }
+                navController.navigate(Screen.Reader.createRoute(novelId, chapterId)) {
+                    launchSingleTop = true
+                }
             } catch (e: Exception) {
                 com.example.logging.AppLogger.w("NavGraph", "Could not restore playing chapter: ${e.message}")
             }
@@ -111,8 +114,11 @@ fun MtlVaultNavGraph(
                 val alreadyThere = entry?.destination?.route == Screen.Reader.route &&
                     entry.arguments?.getString("chapterId") == chapterId
                 if (!alreadyThere) {
-                    navController.navigate(Screen.Reader.createRoute(novelId, chapterId)) {
+                    navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
                         popUpTo(Screen.Library.route)
+                        launchSingleTop = true
+                    }
+                    navController.navigate(Screen.Reader.createRoute(novelId, chapterId)) {
                         launchSingleTop = true
                     }
                 }
@@ -124,7 +130,7 @@ fun MtlVaultNavGraph(
     // If the reader was on screen when the app went to the background and TTS is still active, make sure
     // the reader (not the novel page) is what the user sees when they come back.
     val readerWasOpenWhenLeft = rememberSaveable { mutableStateOf(false) }
-    val lifecycleOwner = LocalContext.current as? LifecycleOwner
+    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, navController) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -156,8 +162,8 @@ fun MtlVaultNavGraph(
                 else -> Unit
             }
         }
-        lifecycleOwner?.lifecycle?.addObserver(observer)
-        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val showTopLevelNav = currentRoute in listOf(
@@ -195,6 +201,7 @@ fun MtlVaultNavGraph(
 
             Scaffold(
                 modifier = Modifier.weight(1f),
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 bottomBar = {
                     Column {
                         if (showMiniPlayer) {
@@ -249,29 +256,46 @@ fun MtlVaultNavGraph(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
                 ) {
                     // Tab 1: Library
                     composable(Screen.Library.route) {
                         val viewModel: LibraryViewModel = viewModel(
                             factory = vmFactory {
-                                LibraryViewModel(application.novelRepository, application.settingsDataStore)
+                                LibraryViewModel(
+                                    repository = application.novelRepository,
+                                    settingsDataStore = application.settingsDataStore,
+                                    ttsManager = application.ttsManager
+                                )
                             }
                         )
                         LibraryScreen(
                             viewModel = viewModel,
                             onOpenNovel = { novelId ->
-                                navController.navigate(Screen.NovelDetail.createRoute(novelId))
+                                navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
+                                    launchSingleTop = true
+                                }
                             },
                             onOpenReader = { novelId, chapterId ->
-                                navController.navigate(Screen.NovelDetail.createRoute(novelId))
-                                navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = false))
+                                navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
+                                    launchSingleTop = true
+                                }
+                                navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = false)) {
+                                    launchSingleTop = true
+                                }
                             },
                             onPlayNovel = { novelId, chapterId ->
-                                navController.navigate(Screen.NovelDetail.createRoute(novelId))
-                                navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = true))
+                                navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
+                                    launchSingleTop = true
+                                }
+                                navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = true)) {
+                                    launchSingleTop = true
+                                }
                             },
                             onOpenReaderAtParagraph = { novelId, chapterId, paragraphIndex ->
-                                navController.navigate(Screen.NovelDetail.createRoute(novelId))
+                                navController.navigate(Screen.NovelDetail.createRoute(novelId)) {
+                                    launchSingleTop = true
+                                }
                                 navController.navigate(
                                     Screen.Reader.createRoute(
                                         novelId = novelId,
@@ -279,7 +303,9 @@ fun MtlVaultNavGraph(
                                         autoPlay = false,
                                         paragraph = paragraphIndex
                                     )
-                                )
+                                ) {
+                                    launchSingleTop = true
+                                }
                             }
                         )
                     }
@@ -302,7 +328,16 @@ fun MtlVaultNavGraph(
                             launchSingleTop = true
                         }
                     },
-                    onAddBook = { navController.navigate(Screen.AddAudiobook.route) }
+                    onPlayBook = { bookId ->
+                        navController.navigate(Screen.AudioPlayer.createRoute(bookId, autoPlay = true)) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onAddBook = {
+                        navController.navigate(Screen.AddAudiobook.route) {
+                            launchSingleTop = true
+                        }
+                    }
                 )
             }
 
@@ -324,7 +359,8 @@ fun MtlVaultNavGraph(
                             repository = application.novelRepository,
                             settingsDataStore = application.settingsDataStore,
                             ttsManager = application.ttsManager,
-                            audioRepository = application.audioRepository
+                            audioRepository = application.audioRepository,
+                            audioController = application.audioController
                         )
                     }
                 )
@@ -345,6 +381,7 @@ fun MtlVaultNavGraph(
                         // Replace the import screen with the player of the new book
                         navController.navigate(Screen.AudioPlayer.createRoute(bookId, autoPlay = false)) {
                             popUpTo(Screen.Audiobooks.route)
+                            launchSingleTop = true
                         }
                     }
                 )
@@ -388,7 +425,12 @@ fun MtlVaultNavGraph(
                 val novelId = backStackEntry.arguments?.getString("novelId") ?: ""
                 val viewModel: NovelDetailViewModel = viewModel(
                     factory = vmFactory {
-                        NovelDetailViewModel(novelId, application.novelRepository, application.settingsDataStore)
+                        NovelDetailViewModel(
+                            novelId = novelId,
+                            repository = application.novelRepository,
+                            settingsDataStore = application.settingsDataStore,
+                            ttsManager = application.ttsManager
+                        )
                     }
                 )
                 val ttsInfo by application.ttsManager.playbackInfo.collectAsStateWithLifecycle()
@@ -397,7 +439,9 @@ fun MtlVaultNavGraph(
                     ttsInfo = ttsInfo,
                     onBackClick = { navController.popBackStack() },
                     onOpenReader = { chapterId ->
-                        navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = false))
+                        navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = false)) {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenReaderAtParagraph = { chapterId, paragraphIndex ->
                         navController.navigate(
@@ -407,19 +451,29 @@ fun MtlVaultNavGraph(
                                 autoPlay = false,
                                 paragraph = paragraphIndex
                             )
-                        )
+                        ) {
+                            launchSingleTop = true
+                        }
                     },
                     onPlayNovel = { chapterId ->
-                        navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = true))
+                        navController.navigate(Screen.Reader.createRoute(novelId, chapterId, autoPlay = true)) {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenEditor = { chapterId ->
-                        navController.navigate(Screen.ChapterEditor.createRoute(novelId, chapterId))
+                        navController.navigate(Screen.ChapterEditor.createRoute(novelId, chapterId)) {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenReplacements = {
-                        navController.navigate(Screen.Replacements.createRoute(novelId))
+                        navController.navigate(Screen.Replacements.createRoute(novelId)) {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenVoices = {
-                        navController.navigate(Screen.Voices.createRoute(novelId))
+                        navController.navigate(Screen.Voices.createRoute(novelId)) {
+                            launchSingleTop = true
+                        }
                     }
                 )
             }
@@ -461,10 +515,14 @@ fun MtlVaultNavGraph(
                     viewModel = viewModel,
                     onBackClick = { navController.popBackStack() },
                     onOpenReplacements = {
-                        navController.navigate(Screen.Replacements.createRoute(novelId))
+                        navController.navigate(Screen.Replacements.createRoute(novelId)) {
+                            launchSingleTop = true
+                        }
                     },
                     onOpenVoices = {
-                        navController.navigate(Screen.Voices.createRoute(novelId))
+                        navController.navigate(Screen.Voices.createRoute(novelId)) {
+                            launchSingleTop = true
+                        }
                     }
                 )
             }

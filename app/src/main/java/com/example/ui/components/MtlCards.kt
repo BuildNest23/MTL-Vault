@@ -61,8 +61,12 @@ import kotlinx.coroutines.withContext
 private val ChapterNumberRegex = Regex("""(?i)chapter\s*(\d+)""")
 
 /** In-memory decoded bitmap cache for novel covers so scrolling stays silky-smooth. */
-private object NovelCoverCache : LruCache<String, ImageBitmap>(10 * 1024 * 1024) {
+object NovelCoverCache : LruCache<String, ImageBitmap>(10 * 1024 * 1024) {
     override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4
+
+    fun clear() {
+        evictAll()
+    }
 }
 
 fun evictNovelCoverCache(coverUri: String?) {
@@ -120,7 +124,8 @@ fun EditorialBookCover(
                         BitmapFactory.decodeStream(it, null, bounds)
                     }
                     var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= 480) sample *= 2
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / (sample * 2) >= 480) sample *= 2
                     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
                     val bmp = context.contentResolver.openInputStream(uri)?.use {
                         BitmapFactory.decodeStream(it, null, opts)

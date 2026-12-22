@@ -116,6 +116,10 @@ class AudioPlaybackService : MediaSessionService() {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent != null && intent.action == null) {
+            // Always satisfy Android's startForeground() contract synchronously first so
+            // startForegroundService() can never throw ForegroundServiceDidNotStartInTimeException
+            // while Media3 builds or posts its media notification asynchronously.
+            showStartingNotification()
             val session = mediaSession
             val exo = session?.player
             val readyForMediaNotif = session != null &&
@@ -126,17 +130,12 @@ class AudioPlaybackService : MediaSessionService() {
                 exo.playbackState != Player.STATE_IDLE &&
                 exo.playerError == null
             if (readyForMediaNotif) {
-                // Playback is active and valid, so Media3 can post its real media notification
-                // (play/pause, chapters, lock screen) and promote the service to foreground itself.
+                // Playback is active and valid, so Media3 upgrades the notification in-place
+                // with its real media notification (play/pause, chapters, lock screen).
                 onUpdateNotification(session!!, true)
-            } else {
-                // Always satisfy Android's startForeground contract immediately, even if the player
-                // is still loading, idle, in error, or no book is currently open.
-                showStartingNotification()
-                if (!controller.state.value.hasBook) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }
+            } else if (!controller.state.value.hasBook) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
         return super.onStartCommand(intent, flags, startId)
@@ -184,11 +183,10 @@ class AudioPlaybackService : MediaSessionService() {
                 .distinctUntilChanged()
                 .collect { kind ->
                     when (kind) {
-                        0 -> {
+                        0, 1 -> {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             stopSelf()
                         }
-                        1 -> stopForeground(STOP_FOREGROUND_REMOVE)
                         else -> Unit
                     }
                 }
