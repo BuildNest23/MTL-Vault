@@ -364,12 +364,15 @@ class NovelDetailViewModel(
                     _events.send(DetailEvent.ShowToast("Imported $count chapter(s) from EPUB."))
                 } else {
                     // Read off the main thread with a 25 MB cap to avoid OOM; strip UTF-8 BOM
-                    val boundedBytes = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            TextFileDecoder.readBoundedBytes(input, TextFileDecoder.MAX_TEXT_FILE_BYTES)
-                        } ?: ByteArray(0)
+                    val (tooLarge, boundedBytes) = withContext(Dispatchers.IO) {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: return@withContext Pair(false, ByteArray(0))
+                        val bytes = input.use {
+                            TextFileDecoder.readBoundedBytes(it, TextFileDecoder.MAX_TEXT_FILE_BYTES)
+                        }
+                        Pair(bytes == null, bytes ?: ByteArray(0))
                     }
-                    if (boundedBytes == null) {
+                    if (tooLarge) {
                         _events.send(DetailEvent.ShowToast("File is too large to import as text (max 25 MB)."))
                         return@launch
                     }

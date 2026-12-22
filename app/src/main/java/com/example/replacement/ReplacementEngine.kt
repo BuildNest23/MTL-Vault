@@ -203,16 +203,7 @@ object ReplacementEngine {
                     i++
                 }
                 '+', '*' -> {
-                    if (lastTokenWasQuantifier) {
-                        if (c == '+') {
-                            // Single possessive modifier (e.g. a++, a*+, a{1,5}+) prevents backtracking
-                            lastTokenWasQuantifier = false
-                            lastTokenWasBackref = false
-                            i++
-                            continue
-                        }
-                        return false
-                    }
+                    if (lastTokenWasQuantifier) return false
                     if (lastTokenWasBackref) return false
                     stack.lastOrNull()?.hasQuantifier = true
                     lastTokenWasQuantifier = true
