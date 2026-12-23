@@ -3,7 +3,6 @@ package com.example.ui.screens.library
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -47,6 +46,7 @@ import androidx.compose.material.icons.outlined.CollectionsBookmark
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.ViewModule
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -104,6 +104,7 @@ import com.example.ui.components.NovelCoverCard
 import com.example.ui.components.NovelSearchResultsList
 import com.example.ui.components.NovelShelvesSheet
 import com.example.ui.components.PromptDialog
+import com.example.ui.components.bookplateColorsFor
 
 private enum class LibraryFilter(val label: String) {
     ALL("All"),
@@ -500,8 +501,11 @@ fun LibraryScreen(
                                                             style = MaterialTheme.typography.labelMedium
                                                         )
                                                     },
-                                                    shape = RoundedCornerShape(10.dp),
+                                                    shape = RoundedCornerShape(20.dp),
+                                                    border = null,
                                                     colors = FilterChipDefaults.filterChipColors(
+                                                        containerColor = MaterialTheme.colorScheme.surface,
+                                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                                         selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
                                                     )
@@ -529,8 +533,11 @@ fun LibraryScreen(
                                                             style = MaterialTheme.typography.labelMedium
                                                         )
                                                     },
-                                                    shape = RoundedCornerShape(10.dp),
+                                                    shape = RoundedCornerShape(20.dp),
+                                                    border = null,
                                                     colors = FilterChipDefaults.filterChipColors(
+                                                        containerColor = MaterialTheme.colorScheme.surface,
+                                                        labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                                                         selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                                         selectedLeadingIconColor = MaterialTheme.colorScheme.secondary
@@ -554,7 +561,13 @@ fun LibraryScreen(
                                                         style = MaterialTheme.typography.labelMedium
                                                     )
                                                 },
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = RoundedCornerShape(20.dp),
+                                                border = null,
+                                                colors = AssistChipDefaults.assistChipColors(
+                                                    containerColor = MaterialTheme.colorScheme.surface,
+                                                    labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    leadingIconContentColor = MaterialTheme.colorScheme.primary
+                                                ),
                                                 modifier = Modifier.testTag("library_add_shelf_chip")
                                             )
                                         }
@@ -614,7 +627,7 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.height(12.dp))
                                     OutlinedButton(
                                         onClick = { viewModel.loadSampleNovel() },
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(14.dp),
                                         modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Icon(Icons.Default.AutoStories, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -635,9 +648,8 @@ fun LibraryScreen(
                                 }
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(16.dp),
-                                    color = MaterialTheme.colorScheme.surface,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surface
                                 ) {
                                     Column(
                                         modifier = Modifier
@@ -959,16 +971,16 @@ private fun ContinueReadingHeroCard(
     val progress = if (novel.totalChapters > 0) {
         (novel.readChapters.toFloat() / novel.totalChapters.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val (coverTint, _) = remember(novel.title) { bookplateColorsFor(novel.title) }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .testTag("library_continue_card")
             .clickable(onClick = onCardClick),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shadowElevation = 2.dp
+        shadowElevation = 1.dp
     ) {
         Box(
             modifier = Modifier
@@ -976,7 +988,8 @@ private fun ContinueReadingHeroCard(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
+                            coverTint.copy(alpha = 0.14f),
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.12f),
                             MaterialTheme.colorScheme.surface
                         )
                     )
@@ -992,12 +1005,12 @@ private fun ContinueReadingHeroCard(
                     title = novel.title,
                     author = novel.author,
                     coverUri = novel.coverUri,
-                    cornerRadius = 11.dp,
+                    cornerRadius = 14.dp,
                     compactBookplate = true,
                     modifier = Modifier
                         .width(84.dp)
                         .aspectRatio(2f / 3f)
-                        .shadow(4.dp, RoundedCornerShape(11.dp), clip = false)
+                        .shadow(5.dp, RoundedCornerShape(14.dp), clip = false)
                 )
 
                 Spacer(modifier = Modifier.width(14.dp))
@@ -1006,7 +1019,7 @@ private fun ContinueReadingHeroCard(
                     Text(
                         text = if (novel.unreadChapters > 0) "CONTINUE READING" else "RECENTLY FINISHED",
                         style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.1.sp),
-                        color = MaterialTheme.colorScheme.secondary
+                        color = MaterialTheme.colorScheme.primary
                     )
 
                     Spacer(modifier = Modifier.height(3.dp))
@@ -1107,9 +1120,8 @@ private fun AddSheetOption(
             .fillMaxWidth()
             .testTag(testTag)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
         Row(
             modifier = Modifier

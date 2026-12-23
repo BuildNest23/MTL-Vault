@@ -626,6 +626,12 @@ class ReaderViewModel(
             if (newSettings.splitLongParagraphs != current.splitLongParagraphs) {
                 settingsDataStore.updateSplitLongParagraphs(newSettings.splitLongParagraphs)
             }
+            if (newSettings.readerWarmth != current.readerWarmth) {
+                settingsDataStore.updateReaderWarmth(newSettings.readerWarmth)
+            }
+            if (newSettings.ttsSpotlight != current.ttsSpotlight) {
+                settingsDataStore.updateTtsSpotlight(newSettings.ttsSpotlight)
+            }
         }
     }
 

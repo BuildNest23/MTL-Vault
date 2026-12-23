@@ -288,10 +288,9 @@ private fun ContinueListeningHeroCard(
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .testTag("audiobooks_continue"),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shadowElevation = 2.dp
+        shadowElevation = 1.dp
     ) {
         Box(
             modifier = Modifier
@@ -299,7 +298,7 @@ private fun ContinueListeningHeroCard(
                 .background(
                     Brush.horizontalGradient(
                         listOf(
-                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.32f),
                             MaterialTheme.colorScheme.surface
                         )
                     )
@@ -317,8 +316,8 @@ private fun ContinueListeningHeroCard(
                     coverUri = book.coverUri,
                     modifier = Modifier
                         .size(84.dp)
-                        .shadow(4.dp, RoundedCornerShape(12.dp), clip = false),
-                    cornerRadius = 12.dp,
+                        .shadow(5.dp, RoundedCornerShape(14.dp), clip = false),
+                    cornerRadius = 14.dp,
                     initialsSize = 26
                 )
                 Column(modifier = Modifier.weight(1f)) {
@@ -386,12 +385,13 @@ private fun EditorialAudioBookCard(
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("audiobook_tile_${book.id}"),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isPlaying) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)
-        ),
+        border = if (isPlaying) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.secondary)
+        } else {
+            null
+        },
         shadowElevation = 1.dp
     ) {
         Column(
@@ -410,8 +410,8 @@ private fun EditorialAudioBookCard(
                     coverUri = book.coverUri,
                     modifier = Modifier
                         .fillMaxSize()
-                        .shadow(3.dp, RoundedCornerShape(11.dp), clip = false),
-                    cornerRadius = 11.dp,
+                        .shadow(3.dp, RoundedCornerShape(14.dp), clip = false),
+                    cornerRadius = 14.dp,
                     initialsSize = 30
                 )
                 if (book.finished) {

@@ -47,12 +47,14 @@ import androidx.compose.ui.unit.sp
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.LightPalette
 import com.example.ui.theme.MattePalette
 
 @Composable
 internal fun AppAppearanceCard(
     appearance: AppAppearance,
     onSelectThemeMode: (AppThemeMode) -> Unit,
+    onSelectLightPalette: (LightPalette) -> Unit,
     onSelectMattePalette: (MattePalette) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit
 ) {
@@ -66,9 +68,9 @@ internal fun AppAppearanceCard(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shadowElevation = 0.5.dp
     ) {
         Column(
             modifier = Modifier
@@ -92,7 +94,7 @@ internal fun AppAppearanceCard(
 
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Soft matte dark surfaces by default—choose Charcoal or another matte tone.",
+                text = "Eye-comfort daylight paper tones and soft matte dark surfaces.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -122,6 +124,67 @@ internal fun AppAppearanceCard(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            // Daylight Palette Picker (2x2)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Daylight Palette",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = if (appearance.dynamicColor && dynamicSupported) {
+                        "Paused (Material You)"
+                    } else {
+                        appearance.lightPalette.label
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (appearance.dynamicColor && dynamicSupported) 0.65f else 1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                LightPalette.entries.chunked(2).forEach { rowPalettes ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowPalettes.forEach { palette ->
+                            val isSelected = appearance.lightPalette == palette && !(appearance.dynamicColor && dynamicSupported)
+                            PaletteSwatchTile(
+                                label = palette.label,
+                                subtitle = palette.subtitle,
+                                previewBackground = palette.previewBackground,
+                                previewSurface = palette.previewSurface,
+                                previewAccent = palette.previewAccent,
+                                previewSecondary = palette.previewSecondary,
+                                previewBorderColor = Color.Black.copy(alpha = 0.10f),
+                                selected = isSelected,
+                                testTag = "settings_light_palette_${palette.key}",
+                                onClick = { onSelectLightPalette(palette) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        repeat(2 - rowPalettes.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Matte Dark Palette Picker (3x2)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -158,9 +221,16 @@ internal fun AppAppearanceCard(
                     ) {
                         rowPalettes.forEach { palette ->
                             val isSelected = appearance.mattePalette == palette && !(appearance.dynamicColor && dynamicSupported)
-                            MattePaletteSwatch(
-                                palette = palette,
+                            PaletteSwatchTile(
+                                label = palette.label,
+                                subtitle = palette.subtitle,
+                                previewBackground = palette.previewBackground,
+                                previewSurface = palette.previewSurface,
+                                previewAccent = palette.previewAccent,
+                                previewSecondary = palette.previewSecondary,
+                                previewBorderColor = Color.White.copy(alpha = 0.14f),
                                 selected = isSelected,
+                                testTag = "settings_matte_palette_${palette.key}",
                                 onClick = { onSelectMattePalette(palette) },
                                 modifier = Modifier.weight(1f)
                             )
@@ -172,24 +242,24 @@ internal fun AppAppearanceCard(
                 }
             }
 
-            if (!effectiveDark && !(appearance.dynamicColor && dynamicSupported)) {
+            if (appearance.dynamicColor && dynamicSupported) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Tapping any matte palette switches to Matte Dark, or switch Theme Mode to Matte Dark to preview it now.",
+                    text = "Tap any palette swatch above to switch from Material You back to curated eye-comfort tones.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            } else if (appearance.dynamicColor && dynamicSupported) {
+            } else if (!effectiveDark) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Tap any matte swatch above to switch from Material You back to matte colors.",
+                    text = "Tapping a Matte Dark swatch switches straight to dark mode; tapping a Daylight swatch previews light mode.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             Spacer(modifier = Modifier.height(14.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Spacer(modifier = Modifier.height(12.dp))
 
             Row(
@@ -205,7 +275,7 @@ internal fun AppAppearanceCard(
                     )
                     Text(
                         text = if (dynamicSupported) {
-                            "Match app accents to your wallpaper instead of matte palettes."
+                            "Match app accents to your wallpaper instead of curated palettes."
                         } else {
                             "Requires Android 12 or newer."
                         },
@@ -225,47 +295,52 @@ internal fun AppAppearanceCard(
 }
 
 @Composable
-private fun MattePaletteSwatch(
-    palette: MattePalette,
+private fun PaletteSwatchTile(
+    label: String,
+    subtitle: String,
+    previewBackground: Color,
+    previewSurface: Color,
+    previewAccent: Color,
+    previewSecondary: Color,
+    previewBorderColor: Color,
     selected: Boolean,
+    testTag: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val borderColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
-    }
-
     Surface(
         modifier = modifier
             .heightIn(min = 76.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .testTag("settings_matte_palette_${palette.key}")
+            .clip(RoundedCornerShape(16.dp))
+            .testTag(testTag)
             .clickable(role = Role.RadioButton, onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = if (selected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
         } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
         },
-        border = BorderStroke(if (selected) 1.5.dp else 1.dp, borderColor)
+        border = if (selected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        }
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Miniature matte two-tone card swatch + accent dots
+            // Miniature two-tone card swatch + accent dots
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(palette.previewBackground)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(previewBackground)
                     .border(
                         width = 0.75.dp,
-                        color = Color.White.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(8.dp)
+                        color = previewBorderColor,
+                        shape = RoundedCornerShape(9.dp)
                     )
                     .padding(horizontal = 5.dp, vertical = 4.dp)
             ) {
@@ -278,21 +353,21 @@ private fun MattePaletteSwatch(
                         modifier = Modifier
                             .width(26.dp)
                             .height(14.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(palette.previewSurface)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(previewSurface)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                         Box(
                             modifier = Modifier
                                 .size(9.dp)
                                 .clip(CircleShape)
-                                .background(palette.previewAccent)
+                                .background(previewAccent)
                         )
                         Box(
                             modifier = Modifier
                                 .size(9.dp)
                                 .clip(CircleShape)
-                                .background(palette.previewSecondary)
+                                .background(previewSecondary)
                         )
                     }
                 }
@@ -305,7 +380,7 @@ private fun MattePaletteSwatch(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = palette.label,
+                        text = label,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -313,7 +388,7 @@ private fun MattePaletteSwatch(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = palette.subtitle,
+                        text = subtitle,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -330,7 +405,7 @@ private fun MattePaletteSwatch(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Check,
-                            contentDescription = "${palette.label} selected",
+                            contentDescription = "$label selected",
                             tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(12.dp)
                         )
@@ -348,9 +423,9 @@ internal fun AppTypographyCard(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shadowElevation = 0.5.dp
     ) {
         Column(
             modifier = Modifier

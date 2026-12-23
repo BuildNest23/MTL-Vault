@@ -19,6 +19,7 @@ import com.example.ui.components.NovelCoverCache
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.LightPalette
 import com.example.ui.theme.MattePalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -78,6 +79,12 @@ class SettingsViewModel(
     fun updateMattePalette(palette: MattePalette) {
         viewModelScope.launch {
             settingsDataStore.updateMattePalette(palette)
+        }
+    }
+
+    fun updateLightPalette(palette: LightPalette) {
+        viewModelScope.launch {
+            settingsDataStore.updateLightPalette(palette)
         }
     }
 

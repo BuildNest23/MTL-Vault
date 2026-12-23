@@ -3,7 +3,6 @@ package com.example.ui.components
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.LruCache
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -257,8 +256,8 @@ fun NovelCoverCard(
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
                 .alpha(if (finished) 0.72f else 1f)
-                .shadow(elevation = 2.dp, shape = RoundedCornerShape(10.dp), clip = false)
-                .clip(RoundedCornerShape(10.dp))
+                .shadow(elevation = 2.dp, shape = RoundedCornerShape(14.dp), clip = false)
+                .clip(RoundedCornerShape(14.dp))
                 .testTag("novel_card_${novel.id}")
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
@@ -266,7 +265,7 @@ fun NovelCoverCard(
                 title = novel.title,
                 author = novel.author,
                 coverUri = novel.coverUri,
-                cornerRadius = 10.dp,
+                cornerRadius = 14.dp,
                 compactBookplate = true,
                 modifier = Modifier.fillMaxSize()
             )
@@ -320,27 +319,26 @@ fun NovelCoverCard(
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
                         .height(3.dp)
-                        .background(Color.Black.copy(alpha = 0.35f))
+                        .background(Color.Black.copy(alpha = 0.30f))
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(progress)
-                            .background(MaterialTheme.colorScheme.secondary)
+                            .background(MaterialTheme.colorScheme.primary)
                     )
                 }
             }
         }
     } else {
-        // Spacious 2-column Warm Editorial Book Card
+        // Spacious 2-column Soft Tonal Editorial Book Card
         Surface(
             modifier = modifier
                 .fillMaxWidth()
                 .testTag("novel_card_${novel.id}")
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)),
             shadowElevation = 1.dp
         ) {
             Column(
@@ -358,11 +356,11 @@ fun NovelCoverCard(
                         title = novel.title,
                         author = novel.author,
                         coverUri = novel.coverUri,
-                        cornerRadius = 11.dp,
+                        cornerRadius = 14.dp,
                         compactBookplate = false,
                         modifier = Modifier
                             .fillMaxSize()
-                            .shadow(elevation = 3.dp, shape = RoundedCornerShape(11.dp), clip = false)
+                            .shadow(elevation = 3.dp, shape = RoundedCornerShape(14.dp), clip = false)
                     )
 
                     BookCoverBadges(
@@ -380,15 +378,15 @@ fun NovelCoverCard(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(bottomStart = 11.dp, bottomEnd = 11.dp))
-                                .height(4.dp)
-                                .background(Color.Black.copy(alpha = 0.35f))
+                                .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
+                                .height(3.dp)
+                                .background(Color.Black.copy(alpha = 0.30f))
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxHeight()
                                     .fillMaxWidth(progress)
-                                    .background(MaterialTheme.colorScheme.secondary)
+                                    .background(MaterialTheme.colorScheme.primary)
                             )
                         }
                     }

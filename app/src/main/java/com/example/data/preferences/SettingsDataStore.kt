@@ -17,6 +17,7 @@ import com.example.tts.gemini.GeminiVoices
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.LightPalette
 import com.example.ui.theme.MattePalette
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -59,11 +60,14 @@ class SettingsDataStore(private val context: Context) {
         val REPLACEMENTS_ENABLED = booleanPreferencesKey("replacements_enabled")
         val DETAILED_LOGGING = booleanPreferencesKey("detailed_logging")
         val SPLIT_LONG_PARAGRAPHS = stringPreferencesKey("split_long_paragraphs")
+        val READER_WARMTH = floatPreferencesKey("reader_warmth")
+        val TTS_SPOTLIGHT = booleanPreferencesKey("tts_spotlight")
         val HIDE_READ_CHAPTERS = booleanPreferencesKey("hide_read_chapters")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val LIBRARY_GRID_COLUMNS = intPreferencesKey("library_grid_columns")
         val APP_THEME_MODE = stringPreferencesKey("app_theme_mode")
         val APP_MATTE_PALETTE = stringPreferencesKey("app_matte_palette")
+        val APP_LIGHT_PALETTE = stringPreferencesKey("app_light_palette")
         val APP_FONT_PRESET = stringPreferencesKey("app_font_preset")
     }
 
@@ -134,7 +138,9 @@ class SettingsDataStore(private val context: Context) {
                 continueReading = preferences[PreferencesKeys.CONTINUE_READING] ?: true,
                 replacementsEnabled = preferences[PreferencesKeys.REPLACEMENTS_ENABLED] ?: true,
                 detailedLogging = preferences[PreferencesKeys.DETAILED_LOGGING] ?: false,
-                splitLongParagraphs = preferences[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] ?: "medium"
+                splitLongParagraphs = preferences[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] ?: "medium",
+                readerWarmth = (preferences[PreferencesKeys.READER_WARMTH] ?: 0f).coerceIn(0f, 0.30f),
+                ttsSpotlight = preferences[PreferencesKeys.TTS_SPOTLIGHT] ?: true
             )
         }
         .distinctUntilChanged()
@@ -191,7 +197,8 @@ class SettingsDataStore(private val context: Context) {
                 themeMode = AppThemeMode.fromKey(preferences[PreferencesKeys.APP_THEME_MODE]),
                 mattePalette = MattePalette.fromKey(preferences[PreferencesKeys.APP_MATTE_PALETTE]),
                 fontPreset = AppFontPreset.fromKey(preferences[PreferencesKeys.APP_FONT_PRESET]),
-                dynamicColor = preferences[PreferencesKeys.DYNAMIC_COLOR] ?: false
+                dynamicColor = preferences[PreferencesKeys.DYNAMIC_COLOR] ?: false,
+                lightPalette = LightPalette.fromKey(preferences[PreferencesKeys.APP_LIGHT_PALETTE])
             )
         }
         .distinctUntilChanged()
@@ -212,6 +219,18 @@ class SettingsDataStore(private val context: Context) {
             // If the user explicitly forced Light mode, switch to Matte Dark so their choice is visible right away
             if (prefs[PreferencesKeys.APP_THEME_MODE] == AppThemeMode.LIGHT.key) {
                 prefs[PreferencesKeys.APP_THEME_MODE] = AppThemeMode.DARK.key
+            }
+        }
+    }
+
+    suspend fun updateLightPalette(palette: LightPalette) {
+        context.dataStore.edit { prefs ->
+            prefs[PreferencesKeys.APP_LIGHT_PALETTE] = palette.key
+            // Turning off Material You lets the chosen daylight palette take effect immediately
+            prefs[PreferencesKeys.DYNAMIC_COLOR] = false
+            // If the user explicitly forced Dark mode, switch to Light so their choice is visible right away
+            if (prefs[PreferencesKeys.APP_THEME_MODE] == AppThemeMode.DARK.key) {
+                prefs[PreferencesKeys.APP_THEME_MODE] = AppThemeMode.LIGHT.key
             }
         }
     }
@@ -245,6 +264,15 @@ class SettingsDataStore(private val context: Context) {
         context.dataStore.edit { it[PreferencesKeys.MAX_WIDTH] = maxWidth.coerceIn(400, 1600) }
     }
 
+    suspend fun updateReaderWarmth(warmth: Float) {
+        val safe = if (warmth.isFinite()) warmth.coerceIn(0f, 0.30f) else 0f
+        context.dataStore.edit { it[PreferencesKeys.READER_WARMTH] = safe }
+    }
+
+    suspend fun updateTtsSpotlight(enabled: Boolean) {
+        context.dataStore.edit { it[PreferencesKeys.TTS_SPOTLIGHT] = enabled }
+    }
+
     suspend fun updateSplitLongParagraphs(enabled: Boolean) {
         context.dataStore.edit {
             it[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] = if (enabled) "medium" else "off"
@@ -268,6 +296,7 @@ class SettingsDataStore(private val context: Context) {
         context.dataStore.edit { prefs ->
             prefs[PreferencesKeys.APP_THEME_MODE] = appearance.themeMode.key
             prefs[PreferencesKeys.APP_MATTE_PALETTE] = appearance.mattePalette.key
+            prefs[PreferencesKeys.APP_LIGHT_PALETTE] = appearance.lightPalette.key
             prefs[PreferencesKeys.APP_FONT_PRESET] = appearance.fontPreset.key
             prefs[PreferencesKeys.DYNAMIC_COLOR] = appearance.dynamicColor
             if (libraryGridColumns != null) {
@@ -468,6 +497,7 @@ class SettingsDataStore(private val context: Context) {
         val safeMaxWidth = settings.maxWidth.coerceIn(400, 1600)
         val safeTtsRate = if (settings.ttsRate.isFinite()) settings.ttsRate.coerceIn(0.25f, 4.0f) else 1.0f
         val safeTtsPitch = if (settings.ttsPitch.isFinite()) settings.ttsPitch.coerceIn(0.25f, 2.5f) else 1.0f
+        val safeWarmth = if (settings.readerWarmth.isFinite()) settings.readerWarmth.coerceIn(0f, 0.30f) else 0f
         val normalizedEngine = if (settings.ttsEngine == "gemini") "api" else settings.ttsEngine
         val normalizedApiType = if (settings.ttsEngine == "gemini" || settings.apiType == "gemini") "gemini" else "openai"
         val rawGeminiModel = settings.geminiModel.trim()
@@ -497,6 +527,8 @@ class SettingsDataStore(private val context: Context) {
             prefs[PreferencesKeys.REPLACEMENTS_ENABLED] = settings.replacementsEnabled
             prefs[PreferencesKeys.DETAILED_LOGGING] = settings.detailedLogging
             prefs[PreferencesKeys.SPLIT_LONG_PARAGRAPHS] = settings.splitLongParagraphs
+            prefs[PreferencesKeys.READER_WARMTH] = safeWarmth
+            prefs[PreferencesKeys.TTS_SPOTLIGHT] = settings.ttsSpotlight
         }
     }
 }

@@ -74,7 +74,8 @@ class MainActivity : ComponentActivity() {
                     darkTheme = isDark,
                     mattePalette = resolved.mattePalette,
                     fontPreset = resolved.fontPreset,
-                    dynamicColor = resolved.dynamicColor
+                    dynamicColor = resolved.dynamicColor,
+                    lightPalette = resolved.lightPalette
                 ) {
                     MtlVaultNavGraph(
                         application = app,

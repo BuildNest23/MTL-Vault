@@ -134,11 +134,12 @@ fun SettingsScreen(
                     SettingsSectionOverline("APPEARANCE & READING")
                 }
 
-                // App Appearance Card (Theme Mode, Matte Dark Palettes & Material You)
+                // App Appearance Card (Theme Mode, Daylight & Matte Dark Palettes, Material You)
                 item {
                     AppAppearanceCard(
                         appearance = appAppearance,
                         onSelectThemeMode = { viewModel.updateAppThemeMode(it) },
+                        onSelectLightPalette = { viewModel.updateLightPalette(it) },
                         onSelectMattePalette = { viewModel.updateMattePalette(it) },
                         onToggleDynamicColor = { viewModel.updateDynamicColor(it) }
                     )
@@ -164,15 +165,22 @@ fun SettingsScreen(
 
                         Text("Paper Theme", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(modifier = Modifier.height(6.dp))
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            val themes = listOf("light" to "Linen", "sepia" to "Sepia", "dark" to "Study", "night" to "Night")
-                            themes.forEachIndexed { index, (key, label) ->
-                                SegmentedButton(
-                                    selected = settings.theme == key,
-                                    onClick = { viewModel.updateTheme(key) },
-                                    shape = SegmentedButtonDefaults.itemShape(index = index, count = themes.size)
-                                ) {
-                                    Text(label, fontSize = 11.sp, maxLines = 1)
+                        val themeRows = listOf(
+                            listOf("light" to "Linen", "sage" to "Sage", "mist" to "Mist", "eink" to "E-Ink"),
+                            listOf("sepia" to "Sepia", "dark" to "Study", "amber" to "Amber", "night" to "Night")
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            themeRows.forEach { rowThemes ->
+                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                    rowThemes.forEachIndexed { index, (key, label) ->
+                                        SegmentedButton(
+                                            selected = settings.theme == key,
+                                            onClick = { viewModel.updateTheme(key) },
+                                            shape = SegmentedButtonDefaults.itemShape(index = index, count = rowThemes.size)
+                                        ) {
+                                            Text(label, fontSize = 11.sp, maxLines = 1)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1108,9 +1116,9 @@ private fun SettingsSectionOverline(text: String) {
 private fun SettingsCard(content: @Composable () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shadowElevation = 0.5.dp
     ) {
         Column(
             modifier = Modifier

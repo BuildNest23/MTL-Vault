@@ -1,7 +1,6 @@
 package com.example.ui.screens.stats
 
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -105,9 +104,8 @@ fun StatsScreen(
                 item {
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(22.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         shadowElevation = 1.dp
                     ) {
                         Box(
@@ -214,7 +212,7 @@ fun StatsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        shadowElevation = 0.5.dp
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(
@@ -298,7 +296,7 @@ fun StatsScreen(
                             .testTag("stats_refresh_card"),
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        shadowElevation = 0.5.dp
                     ) {
                         Column(
                             modifier = Modifier
@@ -372,7 +370,7 @@ private fun MetricCard(
         modifier = modifier,
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shadowElevation = 0.5.dp
     ) {
         Column(
             modifier = Modifier
@@ -407,7 +405,7 @@ private fun LazyListScope.audioStatsItems(audio: AudioStatsSummary) {
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                shadowElevation = 0.5.dp
             ) {
                 Row(
                     modifier = Modifier
@@ -477,7 +475,7 @@ private fun LazyListScope.audioStatsItems(audio: AudioStatsSummary) {
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            shadowElevation = 0.5.dp
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
@@ -549,7 +547,7 @@ private fun LazyListScope.audioStatsItems(audio: AudioStatsSummary) {
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            shadowElevation = 0.5.dp
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(

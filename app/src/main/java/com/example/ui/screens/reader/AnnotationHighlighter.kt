@@ -93,7 +93,7 @@ fun resolveHighlightRange(
 fun highlightWashColor(colorKey: String, readerTheme: String): Color {
     val swatch = EditorialHighlightSwatches.find { it.key == colorKey }
         ?: EditorialHighlightSwatches.first()
-    val isDark = readerTheme == "dark" || readerTheme == "night"
+    val isDark = readerTheme == "dark" || readerTheme == "night" || readerTheme == "amber"
     return if (isDark) swatch.darkWash else swatch.lightWash
 }
 

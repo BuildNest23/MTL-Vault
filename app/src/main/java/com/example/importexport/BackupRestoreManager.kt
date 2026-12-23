@@ -9,6 +9,7 @@ import com.example.data.model.ReaderSettings
 import com.example.ui.theme.AppAppearance
 import com.example.ui.theme.AppFontPreset
 import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.LightPalette
 import com.example.ui.theme.MattePalette
 import android.util.Base64
 import android.util.JsonReader
@@ -164,12 +165,15 @@ object BackupRestoreManager {
         settingsObj.put("continueReading", settings.continueReading)
         settingsObj.put("replacementsEnabled", settings.replacementsEnabled)
         settingsObj.put("splitLongParagraphs", settings.splitLongParagraphs)
+        settingsObj.put("readerWarmth", settings.readerWarmth.toDouble())
+        settingsObj.put("ttsSpotlight", settings.ttsSpotlight)
         dataObj.put("settings", settingsObj)
 
         if (appAppearance != null) {
             val appearanceObj = JSONObject()
             appearanceObj.put("themeMode", appAppearance.themeMode.key)
             appearanceObj.put("mattePalette", appAppearance.mattePalette.key)
+            appearanceObj.put("lightPalette", appAppearance.lightPalette.key)
             appearanceObj.put("fontPreset", appAppearance.fontPreset.key)
             appearanceObj.put("dynamicColor", appAppearance.dynamicColor)
             dataObj.put("appAppearance", appearanceObj)
@@ -350,7 +354,9 @@ object BackupRestoreManager {
                 edgeWifiOnly = sObj.optBoolean("edgeWifiOnly", false),
                 continueReading = sObj.optBoolean("continueReading", true),
                 replacementsEnabled = sObj.optBoolean("replacementsEnabled", true),
-                splitLongParagraphs = sObj.optString("splitLongParagraphs", "medium")
+                splitLongParagraphs = sObj.optString("splitLongParagraphs", "medium"),
+                readerWarmth = sObj.optDouble("readerWarmth", 0.0).toFloat().coerceIn(0f, 0.30f),
+                ttsSpotlight = sObj.optBoolean("ttsSpotlight", true)
             )
         }
 
@@ -359,7 +365,8 @@ object BackupRestoreManager {
                 themeMode = AppThemeMode.fromKey(aObj.optString("themeMode", "")),
                 mattePalette = MattePalette.fromKey(aObj.optString("mattePalette", "")),
                 fontPreset = AppFontPreset.fromKey(aObj.optString("fontPreset", "")),
-                dynamicColor = aObj.optBoolean("dynamicColor", false)
+                dynamicColor = aObj.optBoolean("dynamicColor", false),
+                lightPalette = LightPalette.fromKey(aObj.optString("lightPalette", ""))
             )
         }
         val parsedGridCols = if (dataObj.has("libraryGridColumns") && !dataObj.isNull("libraryGridColumns")) {
@@ -569,11 +576,14 @@ object BackupRestoreManager {
         writer.name("continueReading").value(settings.continueReading)
         writer.name("replacementsEnabled").value(settings.replacementsEnabled)
         writer.name("splitLongParagraphs").value(settings.splitLongParagraphs)
+        writer.name("readerWarmth").value(settings.readerWarmth.toDouble())
+        writer.name("ttsSpotlight").value(settings.ttsSpotlight)
         writer.endObject()
         if (appAppearance != null) {
             writer.name("appAppearance").beginObject()
             writer.name("themeMode").value(appAppearance.themeMode.key)
             writer.name("mattePalette").value(appAppearance.mattePalette.key)
+            writer.name("lightPalette").value(appAppearance.lightPalette.key)
             writer.name("fontPreset").value(appAppearance.fontPreset.key)
             writer.name("dynamicColor").value(appAppearance.dynamicColor)
             writer.endObject()
@@ -735,6 +745,7 @@ object BackupRestoreManager {
         }
         var themeMode = AppThemeMode.SYSTEM
         var mattePalette = MattePalette.CHARCOAL
+        var lightPalette = LightPalette.WARM_LINEN
         var fontPreset = AppFontPreset.EDITORIAL
         var dynamicColor = false
         reader.beginObject()
@@ -742,6 +753,7 @@ object BackupRestoreManager {
             when (reader.nextName()) {
                 "themeMode" -> themeMode = AppThemeMode.fromKey(reader.stringOrNull())
                 "mattePalette" -> mattePalette = MattePalette.fromKey(reader.stringOrNull())
+                "lightPalette" -> lightPalette = LightPalette.fromKey(reader.stringOrNull())
                 "fontPreset" -> fontPreset = AppFontPreset.fromKey(reader.stringOrNull())
                 "dynamicColor" -> dynamicColor = reader.boolOr(false)
                 else -> reader.skipValue()
@@ -752,7 +764,8 @@ object BackupRestoreManager {
             themeMode = themeMode,
             mattePalette = mattePalette,
             fontPreset = fontPreset,
-            dynamicColor = dynamicColor
+            dynamicColor = dynamicColor,
+            lightPalette = lightPalette
         )
     }
 
@@ -1142,6 +1155,7 @@ object BackupRestoreManager {
         var geminiModel = ""; var geminiVoice = ""
         var edgeVoice = ""; var edgeWifiOnly = false
         var continueReading = true; var replacementsEnabled = true; var split = "medium"
+        var readerWarmth = 0.0; var ttsSpotlight = true
         reader.beginObject()
         while (reader.hasNext()) {
             when (reader.nextName()) {
@@ -1168,6 +1182,8 @@ object BackupRestoreManager {
                 "continueReading" -> continueReading = reader.boolOr(true)
                 "replacementsEnabled" -> replacementsEnabled = reader.boolOr(true)
                 "splitLongParagraphs" -> split = reader.stringOrNull() ?: split
+                "readerWarmth" -> readerWarmth = reader.doubleOr(0.0)
+                "ttsSpotlight" -> ttsSpotlight = reader.boolOr(true)
                 else -> reader.skipValue()
             }
         }
@@ -1199,7 +1215,9 @@ object BackupRestoreManager {
             edgeWifiOnly = edgeWifiOnly,
             continueReading = continueReading,
             replacementsEnabled = replacementsEnabled,
-            splitLongParagraphs = split
+            splitLongParagraphs = split,
+            readerWarmth = readerWarmth.toFloat().coerceIn(0f, 0.30f),
+            ttsSpotlight = ttsSpotlight
         )
     }
 }

@@ -9,6 +9,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -92,7 +95,11 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.derivedStateOf
@@ -137,12 +144,20 @@ import com.example.ui.components.TtsPlayerBar
 import com.example.ui.theme.LoraFontFamily
 import com.example.ui.theme.PlayfairDisplayFontFamily
 import com.example.ui.theme.PlusJakartaSansFontFamily
+import com.example.ui.theme.ReaderAmberBg
+import com.example.ui.theme.ReaderAmberText
 import com.example.ui.theme.ReaderDarkBg
 import com.example.ui.theme.ReaderDarkText
+import com.example.ui.theme.ReaderEinkBg
+import com.example.ui.theme.ReaderEinkText
 import com.example.ui.theme.ReaderLightBg
 import com.example.ui.theme.ReaderLightText
+import com.example.ui.theme.ReaderMistBg
+import com.example.ui.theme.ReaderMistText
 import com.example.ui.theme.ReaderNightBg
 import com.example.ui.theme.ReaderNightText
+import com.example.ui.theme.ReaderSageBg
+import com.example.ui.theme.ReaderSageText
 import com.example.ui.theme.ReaderSepiaBg
 import com.example.ui.theme.ReaderSepiaText
 
@@ -459,20 +474,60 @@ fun ReaderScreen(
         viewModel.ttsRemainingSeconds()
     }
 
-    // Determine colors based on reading theme
-    val (bgColor, textColor, topBarBg) = when (settings.theme) {
+    // Determine colors based on reading theme (smoothly animated on switch)
+    val (targetBgColor, targetTextColor, targetTopBarBg) = when (settings.theme) {
+        "sage" -> Triple(ReaderSageBg, ReaderSageText, Color(0xFFE6ECE5))
+        "mist" -> Triple(ReaderMistBg, ReaderMistText, Color(0xFFE9EEF3))
+        "eink" -> Triple(ReaderEinkBg, ReaderEinkText, Color(0xFFE1E1DB))
         "sepia" -> Triple(ReaderSepiaBg, ReaderSepiaText, Color(0xFFEFE4C8))
         "dark" -> Triple(ReaderDarkBg, ReaderDarkText, Color(0xFF232019))
+        "amber" -> Triple(ReaderAmberBg, ReaderAmberText, Color(0xFF231D18))
         "night" -> Triple(ReaderNightBg, ReaderNightText, Color(0xFF0A0A0A))
         else -> Triple(ReaderLightBg, ReaderLightText, Color(0xFFFFFFFF))
     }
+    val bgColor by animateColorAsState(
+        targetValue = targetBgColor,
+        animationSpec = tween(durationMillis = 260),
+        label = "reader_bg"
+    )
+    val textColor by animateColorAsState(
+        targetValue = targetTextColor,
+        animationSpec = tween(durationMillis = 260),
+        label = "reader_text"
+    )
+    val topBarBg by animateColorAsState(
+        targetValue = targetTopBarBg,
+        animationSpec = tween(durationMillis = 260),
+        label = "reader_topbar_bg"
+    )
+    val animatedWarmth by animateFloatAsState(
+        targetValue = settings.readerWarmth.coerceIn(0f, 0.30f),
+        animationSpec = tween(durationMillis = 220),
+        label = "reader_warmth"
+    )
 
     val sentenceHighlightColor = remember(settings.theme) {
         when (settings.theme) {
-            "sepia" -> Color(0xFFC48B36).copy(alpha = 0.32f) // warm golden amber
-            "dark" -> Color(0xFFFDD835).copy(alpha = 0.28f)  // soft yellow glow on dark
-            "night" -> Color(0xFF4CAF50).copy(alpha = 0.26f) // calm emerald green on black
-            else -> Color(0xFFFFD54F).copy(alpha = 0.40f)    // classic sunny yellow on light
+            "sage" -> Color(0xFF2D6A4F).copy(alpha = 0.22f)   // calm botanical sage wash
+            "mist" -> Color(0xFF3B668E).copy(alpha = 0.22f)   // cool slate blue wash
+            "eink" -> Color(0xFF3D3D39).copy(alpha = 0.16f)   // crisp low-chroma paper wash
+            "sepia" -> Color(0xFFC48B36).copy(alpha = 0.30f)  // warm golden amber
+            "dark" -> Color(0xFFFDD835).copy(alpha = 0.26f)   // soft yellow glow on dark
+            "amber" -> Color(0xFFDCA05A).copy(alpha = 0.26f)  // warm amber lamp wash
+            "night" -> Color(0xFF4CAF50).copy(alpha = 0.24f)  // calm emerald green on black
+            else -> Color(0xFFFFD54F).copy(alpha = 0.36f)     // classic sunny yellow on linen
+        }
+    }
+    val spotlightAccentColor = remember(settings.theme) {
+        when (settings.theme) {
+            "sage" -> Color(0xFF2D6A4F)
+            "mist" -> Color(0xFF3B668E)
+            "eink" -> Color(0xFF3D3D39)
+            "sepia" -> Color(0xFFB36B2C)
+            "dark" -> Color(0xFF82CCA0)
+            "amber" -> Color(0xFFDCA05A)
+            "night" -> Color(0xFF66BB6A)
+            else -> Color(0xFF245940)
         }
     }
 
@@ -694,8 +749,11 @@ fun ReaderScreen(
                     readerTheme = settings.theme,
                     currentChapterId = chapter?.id,
                     isTtsActiveForChapter = isTtsForThisChapter,
+                    ttsSpotlightEnabled = settings.ttsSpotlight,
+                    activeTtsParagraphIndex = if (isTtsForThisChapter) ttsInfo.currentChunkIndex else -1,
                     highlightStateFlow = viewModel.ttsHighlightState,
                     highlightColor = sentenceHighlightColor,
+                    spotlightAccentColor = spotlightAccentColor,
                     textStyle = paragraphTextStyle,
                     maxWidth = effectiveMaxWidth,
                     onClick = { controlsVisible = !controlsVisible },
@@ -765,6 +823,15 @@ fun ReaderScreen(
             }
         }
         }
+        }
+
+        // Subtle warm amber eye-comfort tint overlay (pointer-passthrough; sits below controls)
+        if (animatedWarmth > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFFE8963A).copy(alpha = animatedWarmth))
+            )
         }
 
         ReaderSelectionPopup(
@@ -1392,8 +1459,11 @@ private fun ReaderParagraphItem(
     readerTheme: String,
     currentChapterId: String?,
     isTtsActiveForChapter: Boolean,
+    ttsSpotlightEnabled: Boolean,
+    activeTtsParagraphIndex: Int,
     highlightStateFlow: StateFlow<TtsHighlightState>,
     highlightColor: Color,
+    spotlightAccentColor: Color,
     textStyle: TextStyle,
     maxWidth: Dp,
     onClick: () -> Unit,
@@ -1413,6 +1483,14 @@ private fun ReaderParagraphItem(
             }
         }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(initialValue = null)
+
+    val isSpotlightActive = isTtsActiveForChapter && ttsSpotlightEnabled && activeTtsParagraphIndex >= 0
+    val isActiveTtsParagraph = isTtsActiveForChapter && (highlightRange != null || activeTtsParagraphIndex == paraIndex)
+    val paragraphAlpha by animateFloatAsState(
+        targetValue = if (isSpotlightActive && !isActiveTtsParagraph) 0.44f else 1f,
+        animationSpec = tween(durationMillis = 220),
+        label = "tts_spotlight_alpha"
+    )
 
     val bookmarkAnnotation = remember(paragraphAnnotations) {
         paragraphAnnotations.firstOrNull { it.type == NovelAnnotationEntity.TYPE_BOOKMARK }
@@ -1454,6 +1532,7 @@ private fun ReaderParagraphItem(
             .fillMaxWidth()
             .widthIn(max = maxWidth)
             .padding(bottom = 12.dp)
+            .alpha(paragraphAlpha)
     ) {
         if (bookmarkAnnotation != null) {
             Surface(
@@ -1527,6 +1606,17 @@ private fun ReaderParagraphItem(
                 modifier = Modifier
                     .fillMaxWidth()
                     .drawBehind {
+                        if (isSpotlightActive && isActiveTtsParagraph && size.height > 0f) {
+                            val barWidth = 3.dp.toPx()
+                            val barOffset = 10.dp.toPx()
+                            val barRadius = 2.dp.toPx()
+                            drawRoundRect(
+                                color = spotlightAccentColor.copy(alpha = 0.85f),
+                                topLeft = Offset(x = -barOffset, y = 2.dp.toPx()),
+                                size = Size(width = barWidth, height = (size.height - 4.dp.toPx()).coerceAtLeast(4f)),
+                                cornerRadius = CornerRadius(barRadius, barRadius)
+                            )
+                        }
                         val layout = textLayoutResult ?: return@drawBehind
                         val layoutLen = layout.layoutInput.text.length
                         if (layoutLen == 0) return@drawBehind

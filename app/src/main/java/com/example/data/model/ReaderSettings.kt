@@ -14,7 +14,7 @@ enum class ParagraphSplitMode(val maxChars: Int, val label: String) {
 }
 
 data class ReaderSettings(
-    val theme: String = "light", // "light", "sepia", "dark", "night"
+    val theme: String = "light", // "light", "sage", "mist", "eink", "sepia", "dark", "amber", "night"
     val fontSize: Int = 18,
     val lineHeight: Float = 1.75f,
     val fontFamily: String = "serif", // "serif" or "sans"
@@ -40,7 +40,9 @@ data class ReaderSettings(
     val continueReading: Boolean = true,
     val replacementsEnabled: Boolean = true,
     val detailedLogging: Boolean = false,
-    val splitLongParagraphs: String = "medium" // "off", "short", "medium", "long"
+    val splitLongParagraphs: String = "medium", // "off", "short", "medium", "long"
+    val readerWarmth: Float = 0f, // 0f..0.30f subtle warm amber eye-comfort tint over reader
+    val ttsSpotlight: Boolean = true // gently dim inactive paragraphs while TTS speaks
 ) {
     /** True when the online voice API engine is selected (including legacy "gemini" value). */
     val isApiEngine: Boolean

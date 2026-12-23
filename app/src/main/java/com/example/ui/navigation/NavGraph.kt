@@ -201,6 +201,7 @@ fun MtlVaultNavGraph(
 
             Scaffold(
                 modifier = Modifier.weight(1f),
+                containerColor = androidx.compose.material3.MaterialTheme.colorScheme.background,
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 bottomBar = {
                     Column {

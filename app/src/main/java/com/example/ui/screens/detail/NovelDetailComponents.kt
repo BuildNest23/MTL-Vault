@@ -101,10 +101,9 @@ internal fun NovelBookJacketHero(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shadowElevation = 2.dp
+        shadowElevation = 1.dp
     ) {
         Box(
             modifier = Modifier
@@ -112,7 +111,8 @@ internal fun NovelBookJacketHero(
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            clothTint.copy(alpha = 0.14f),
+                            clothTint.copy(alpha = 0.20f),
+                            clothTint.copy(alpha = 0.05f),
                             MaterialTheme.colorScheme.surface
                         )
                     )
@@ -131,12 +131,12 @@ internal fun NovelBookJacketHero(
                         title = novel.title,
                         author = novel.author,
                         coverUri = novel.coverUri,
-                        cornerRadius = 12.dp,
+                        cornerRadius = 14.dp,
                         compactBookplate = false,
                         modifier = Modifier
                             .width(100.dp)
                             .aspectRatio(2f / 3f)
-                            .shadow(6.dp, RoundedCornerShape(12.dp), clip = false)
+                            .shadow(8.dp, RoundedCornerShape(14.dp), clip = false)
                     )
 
                     Spacer(modifier = Modifier.width(16.dp))
@@ -330,16 +330,8 @@ private fun UtilityPillTile(
         modifier = modifier
             .testTag(testTag)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
-        color = if (highlight) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (highlight) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+        shape = RoundedCornerShape(16.dp),
+        color = if (highlight) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier
@@ -384,25 +376,24 @@ internal fun EditorialChapterRow(
 ) {
     val containerColor = when {
         isSelected -> MaterialTheme.colorScheme.primaryContainer
-        isSpeaking -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
-        isCurrent && !chapter.read -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        isSpeaking -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        isCurrent && !chapter.read -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
         else -> MaterialTheme.colorScheme.surface
     }
 
-    val borderColor = when {
-        isSelected -> MaterialTheme.colorScheme.primary
-        isSpeaking -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f)
-        isCurrent && !chapter.read -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
+    val rowBorder = if (isSelected) {
+        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+    } else {
+        null
     }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor)
+        border = rowBorder
     ) {
         Row(
             modifier = Modifier

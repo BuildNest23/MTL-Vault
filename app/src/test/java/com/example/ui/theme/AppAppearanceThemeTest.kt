@@ -14,6 +14,7 @@ class AppAppearanceThemeTest {
         val defaults = AppAppearance()
         assertEquals(AppThemeMode.SYSTEM, defaults.themeMode)
         assertEquals(MattePalette.CHARCOAL, defaults.mattePalette)
+        assertEquals(LightPalette.WARM_LINEN, defaults.lightPalette)
         assertEquals(AppFontPreset.EDITORIAL, defaults.fontPreset)
         assertEquals(false, defaults.dynamicColor)
     }
@@ -42,6 +43,37 @@ class AppAppearanceThemeTest {
         }
         assertEquals(MattePalette.CHARCOAL, MattePalette.fromKey("unknown_key"))
         assertEquals(MattePalette.CHARCOAL, MattePalette.fromKey(null))
+    }
+
+    @Test
+    fun allLightPalettesHaveUniqueDaylightBackgroundsAndRoundTripKeys() {
+        val backgrounds = LightPalette.entries.map { colorSchemeFor(it).background }.toSet()
+        assertEquals(LightPalette.entries.size, backgrounds.size)
+
+        LightPalette.entries.forEach { palette ->
+            assertEquals(palette, LightPalette.fromKey(palette.key))
+            val scheme = colorSchemeFor(palette)
+            assertTrue(
+                "${palette.label} background should remain in calm daylight luminance range",
+                scheme.background.luminance() > 0.70f
+            )
+            assertNotEquals(scheme.background, scheme.surface)
+        }
+        assertEquals(LightPalette.WARM_LINEN, LightPalette.fromKey("unknown_light"))
+        assertEquals(LightPalette.WARM_LINEN, LightPalette.fromKey(null))
+    }
+
+    @Test
+    fun amberNightPaletteUsesLowBlueLightWarmTones() {
+        val amber = colorSchemeFor(MattePalette.AMBER_NIGHT)
+        assertTrue(
+            "Warm Amber Night primary accent should have warmer red than blue channel",
+            amber.primary.red > amber.primary.blue
+        )
+        assertTrue(
+            "Warm Amber Night card surface should be lifted above background",
+            amber.surface.luminance() > amber.background.luminance()
+        )
     }
 
     @Test
